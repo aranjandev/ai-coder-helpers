@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -125,3 +126,80 @@ def generate_agents_section(
 
     return "\n".join(lines) + "\n"
 
+
+
+SCHEMA_FENCE = "~~~~"
+
+_SCHEMA_LANGUAGES = {".md": "markdown", ".yaml": "yaml", ".json": "json"}
+
+
+def render_role_body(registry, agent, substitute, core_dir: str = ".jira2pr") -> str:
+    """Return an agent's canonical body with its artifact schema inlined.
+
+    Every platform uses this, so the role instructions and the exact output
+    format travel together whichever harness runs the role.
+    """
+
+    body = substitute(registry.agent_body(agent.slug)).rstrip() + "\n"
+
+    if not agent.artifact_schema:
+        return body
+
+    schema = registry.artifact_schema_body(agent.artifact_schema).rstrip()
+    language = _SCHEMA_LANGUAGES.get(Path(agent.artifact_schema).suffix, "")
+
+    lines = [
+        "",
+        "## Output Schema",
+        "",
+        f"Your output must conform exactly to this schema (`{core_dir}/artifacts/{agent.artifact_schema}`).",
+    ]
+    if agent.kind != "supervisor":
+        lines.append(
+            "When you write the artifact file, check it with "
+            "`jira2pr validate-artifact <path> --fix` and fix every reported error."
+        )
+    lines += [
+        "",
+        f"{SCHEMA_FENCE}{language}",
+        schema,
+        SCHEMA_FENCE,
+        "",
+    ]
+    return body + "\n".join(lines)
+
+
+def render_states_table(workflow, registry) -> list[str]:
+    """Markdown table of a workflow's states and who judges each one."""
+
+    lines = [
+        "## States",
+        "",
+        "| State | Worker | Judged by | Max Attempts |",
+        "|-------|--------|-----------|--------------|",
+    ]
+    for state in workflow.states.values():
+        if state.terminal:
+            lines.append(f"| `{state.name}` | — | terminal (outcome: {state.outcome}) | — |")
+            continue
+        attempts = (
+            state.max_attempts
+            if state.max_attempts is not None
+            else registry.execution_policy.default_max_attempts
+        )
+        if state.budget is not None:
+            attempts = f"shared `{state.budget}` ({workflow.budgets[state.budget]})"
+        if state.kind == "verification":
+            judge = "`jira2pr verify-implementation`"
+            worker = "— (deterministic)"
+        elif state.worker == "reviewer":
+            judge = "`review-verdict` block"
+            worker = f"`{state.worker}`"
+        elif not state.supervised:
+            judge = "deterministic checks"
+            worker = f"`{state.worker}`"
+        else:
+            judge = f"validator + supervisor (`{state.success_criteria}`)"
+            worker = f"`{state.worker}`"
+        lines.append(f"| `{state.name}` | {worker} | {judge} | {attempts} |")
+    return lines

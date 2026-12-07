@@ -69,3 +69,22 @@ def test_non_git_directory_checks_nothing(tmp_path: Path):
     (tmp_path / "f.py").write_text("x = 2\n", encoding="utf-8")
 
     assert revert_out_of_scope(snapshot, allowed=set()) == []
+
+
+def test_jira2pr_runtime_data_is_never_reverted(repo: Path):
+    log = repo / ".jira2pr/logs/jira2pr.log"
+    log.parent.mkdir(parents=True)
+    log.write_text("start\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "track log")
+    snapshot = capture_scope(repo)
+
+    log.write_text("start\nmore\n", encoding="utf-8")
+    artifact = repo / ".jira2pr/artifacts/T-1/review.md"
+    artifact.parent.mkdir(parents=True)
+    artifact.write_text("# stray\n", encoding="utf-8")
+
+    reverted = revert_out_of_scope(snapshot, allowed={repo / "allowed.py"})
+
+    assert reverted == [".jira2pr/artifacts/T-1/review.md"]
+    assert log.read_text(encoding="utf-8") == "start\nmore\n"

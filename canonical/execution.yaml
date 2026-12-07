@@ -1,0 +1,56 @@
+# Execution defaults: which agent CLI runs each workflow role, and with
+# which model. `jira2pr init` copies this into .jira2pr/config/execution.yaml
+# and sets `default_driver` from the platform (copilot -> copilot-cli,
+# claude -> claude-code, runtime -> copilot-cli). Edit the generated file to
+# change drivers, models or endpoints for one project.
+#
+# Mix local and remote models per role with `endpoints` and `roles`:
+#
+#   endpoints:
+#     local-ollama: {kind: ollama, base_url: http://127.0.0.1:11434}
+#   roles:
+#     coder: {driver: copilot-cli, model: qwen3-coder:30b, endpoint: local-ollama}
+#
+# Endpoint kinds:
+#   ollama             Ollama server (Copilot CLI: OLLAMA_HOST; Claude Code:
+#                      Anthropic-compatible API via ANTHROPIC_BASE_URL)
+#   anthropic          any Anthropic-compatible API (Claude Code)
+#   copilot-providers  a Copilot CLI providers.json (providers_config: <path>)
+# Any endpoint may also set `env:` variables passed to the CLI process.
+
+# plan: the coder implements the whole plan in one run (recommended).
+# task: one run per plan task, for models that edit one file reliably.
+implement_strategy: plan
+
+timeout_seconds: 1800
+
+drivers:
+  copilot-cli:
+    models:
+      jira-reader: gpt-6-luna
+      researcher: gpt-6-luna
+      planner: claude-sonnet-5.5
+      coder: claude-haiku-5.5
+      reviewer: gpt-6.1-sol
+      pr-author: gpt-6-luna
+      supervisor: claude-haiku-5.5
+    extra_args: []
+  claude-code:
+    models:
+      jira-reader: haiku
+      researcher: sonnet
+      planner: opus
+      coder: sonnet
+      reviewer: opus
+      pr-author: haiku
+      supervisor: haiku
+    extra_args: []
+
+endpoints: {}
+
+roles: {}
+
+verification:
+  test_command: make test
+  lint_command: make lint
+  lint_fix_command: uv run ruff check --fix

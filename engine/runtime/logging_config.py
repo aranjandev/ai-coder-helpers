@@ -10,12 +10,17 @@ import sys
 from pathlib import Path
 
 
-def setup_logging(log_dir: Path | None = None, log_level: str = "INFO") -> logging.Logger:
+def setup_logging(
+    log_dir: Path | None = None,
+    log_level: str = "INFO",
+    stream=None,
+) -> logging.Logger:
     """Configure root logger with both console and file handlers.
 
     Args:
         log_dir: Directory to write log files. If None, only console logging is enabled.
         log_level: Logging level (DEBUG, INFO, WARNING, ERROR, CRITICAL).
+        stream: Console stream (default stdout). Commands that print JSON use stderr.
 
     Returns:
         Configured logger instance.
@@ -33,7 +38,7 @@ def setup_logging(log_dir: Path | None = None, log_level: str = "INFO") -> loggi
     )
 
     # Console handler
-    console_handler = logging.StreamHandler(sys.stdout)
+    console_handler = logging.StreamHandler(stream or sys.stdout)
     console_handler.setLevel(getattr(logging, log_level.upper(), logging.INFO))
     console_handler.setFormatter(formatter)
     logger.addHandler(console_handler)

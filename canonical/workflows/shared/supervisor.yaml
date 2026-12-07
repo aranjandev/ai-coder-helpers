@@ -33,6 +33,12 @@ supervisor:
       outcome is "escalate" instead of "failure" — escalation always takes
       precedence over failure when human judgment is required.
 
+  # Structural validity (sections, YAML/JSON shape, verdict blocks, file
+  # paths) is checked deterministically before the supervisor runs. The
+  # supervisor judges meaning only. Output must validate against
+  # artifacts/supervisor.schema.json.
   instructions: |
-    Evaluate worker output against gates.
-    Return only valid YAML.
+    Evaluate the worker output against the state's success criteria.
+    Structure and format were already validated; do not fail an artifact
+    for formatting, section order, or wording.
+    Return only one JSON object matching artifacts/supervisor.schema.json.

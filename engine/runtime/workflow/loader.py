@@ -31,6 +31,7 @@ from assembler.model import (
     WorkflowSpec,
 )
 
+from runtime.drivers.config import ExecutionConfig
 from runtime.logging_config import get_logger
 
 logger = get_logger("workflow.loader")
@@ -57,7 +58,7 @@ class RuntimeProject:
     execution_policy: ExecutionPolicy | None = None
     capabilities: dict[str, CapabilitySpec] = field(default_factory=dict)
     config: dict = field(default_factory=dict)
-    backend_config: dict = field(default_factory=dict)
+    execution: ExecutionConfig = field(default_factory=ExecutionConfig)
     warnings: list[str] = field(default_factory=list)
 
     @classmethod
@@ -67,7 +68,7 @@ class RuntimeProject:
         if not core_dir.is_dir():
             logger.error(f"{core_dir} not found")
             raise FileNotFoundError(
-                f"{core_dir} not found — run `jira2pr init --platform runtime` first."
+                f"{core_dir} not found — run `jira2pr init` first."
             )
 
         logger.debug(f"Core directory found: {core_dir}")
@@ -79,36 +80,14 @@ class RuntimeProject:
             load_yaml(core_dir / "config.yaml")
             or {}
         )
-        platform = project.config.get("platform")
-        if not platform:
-            raise ValueError(
-                f"Missing 'platform' in {core_dir / 'config.yaml'}"
-            )
-
-        logger.debug(
-            "Runtime platform: %s",
-            platform,
-        )
-        backend_config_path = (
-            core_dir
-            / "config"
-            / f"{platform}.yaml"
-        )
-        if not backend_config_path.is_file():
+        execution_path = core_dir / "config" / "execution.yaml"
+        if not execution_path.is_file():
             raise FileNotFoundError(
-                f"Backend configuration not found: "
-                f"{backend_config_path} — the package was generated for "
-                f"platform '{platform}', which does not provide a runtime "
-                f"backend. Re-run `jira2pr init --platform runtime`."
+                f"Execution configuration not found: {execution_path} — "
+                "re-run `jira2pr init` to generate it."
             )
-        logger.debug(
-            "Loading backend configuration: %s",
-            backend_config_path,
-        )
-        project.backend_config = (
-            load_yaml(backend_config_path)
-            or {}
-        )
+        logger.debug("Loading execution configuration: %s", execution_path)
+        project.execution = ExecutionConfig.from_dict(load_yaml(execution_path))
 
         logger.debug("Parsing agents")
         for item in project.config.get("agents", []):
@@ -230,15 +209,12 @@ class RuntimeProject:
 
 
     def project_instructions_path(self) -> Path | None:
-        """Return repository-level project instructions when available.
-
-        AGENTS.md is the platform-neutral/default location used by the Aider
-        runtime. Copilot may instead use .github/copilot-instructions.md.
-        """
+        """Return repository-level project instructions when available."""
         repo_root = self.core_dir.parent
 
         candidates = [
             repo_root / "AGENTS.md",
+            repo_root / "CLAUDE.md",
             repo_root / ".github" / "copilot-instructions.md",
         ]
 
@@ -250,47 +226,6 @@ class RuntimeProject:
         logger.debug("No project instructions found")
         return None
 
-
-    def model_for_agent(
-        self,
-        slug: str,
-    ) -> str:
-        """Return the platform-configured model for an agent."""
-
-        model = (
-            self.backend_config
-            .get("models", {})
-            .get(slug)
-        )
-
-        if not model:
-            raise ValueError(
-                f"No model configured for agent '{slug}'"
-            )
-
-        return model
-
-    def map_tokens_for(
-        self,
-        execution_mode: str,
-    ) -> int | None:
-        """Return the configured repo-map token budget for an execution mode."""
-
-        execution = self.backend_config.get(
-            "execution",
-            {},
-        )
-
-        mode_config = execution.get(
-            execution_mode,
-            {},
-        )
-
-        value = mode_config.get(
-            "map_tokens"
-        )
-
-        if value is None:
-            return None
-
-        return int(value)    
+    def verification_config(self) -> dict[str, str]:
+        """Return the deterministic test, lint and lint-fix commands."""
+        return dict(self.execution.verification)

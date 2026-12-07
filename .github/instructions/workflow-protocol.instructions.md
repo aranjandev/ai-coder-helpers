@@ -4,6 +4,8 @@ description: "How to evaluate worker output and transition between workflow stat
 
 # Workflow Protocol
 
+The jira2pr executor applies this protocol: transitions, retries and budgets are computed in Python (`jira2pr run`, or `jira2pr next` / `jira2pr record` in Steps mode). Agents never apply transitions themselves. Structure is validated deterministically (`jira2pr validate-artifact`, `jira2pr verify-implementation`) before the supervisor judges meaning.
+
 Every state has bounded retries (default max attempts: 1). Exhausting retries **escalates** the workflow rather than looping forever.
 
 A global safety net additionally caps total state visits per run at **40** (a workflow may override this), guarding against oscillation between any two or more states independent of their individual retry budgets.

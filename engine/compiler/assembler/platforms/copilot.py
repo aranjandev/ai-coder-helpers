@@ -14,7 +14,12 @@ from assembler.model import (
     WorkflowSpec,
 )
 from assembler.registry import CanonicalRegistry
-from assembler.templates import execution_policy_vars, generate_agents_section
+from assembler.templates import (
+    execution_policy_vars,
+    generate_agents_section,
+    render_role_body,
+    render_states_table,
+)
 from assembler.writer import FileWriter
 
 # Native (non-script) capability -> VS Code Copilot tool mapping.
@@ -34,13 +39,21 @@ class CopilotAssembler(PlatformAssembler):
     }
 
     # The Copilot-specific UX shell lives under .github/; the platform-neutral
-    # payload (workflows, artifacts, capabilities, state) lives under
-    # .jira2pr/ via assemble_core() and is shared with the Aider adapter.
+    # payload (workflows, artifacts, role bodies, execution config, state)
+    # lives under .jira2pr/ via assemble_core() and is shared by every platform.
     GITHUB_PREFIX = ".github"
+    default_driver = "copilot-cli"
 
     def assemble(self, registry: CanonicalRegistry, writer: FileWriter) -> None:
         self.TEMPLATE_VARS = {**self.TEMPLATE_VARS, **execution_policy_vars(registry.execution_policy)}
-        assemble_core(registry, writer, self.name, self.runtime_root)
+        assemble_core(
+            registry,
+            writer,
+            self.name,
+            self.runtime_root,
+            default_driver=self.default_driver,
+            substitute=self.substitute,
+        )
         self._assemble_agents(registry, writer)
         self._assemble_prompts(registry, writer)
         self._assemble_instructions(registry, writer)
@@ -68,16 +81,27 @@ class CopilotAssembler(PlatformAssembler):
                 tools.add("execute")
             if binding.can_delegate:
                 tools.add("agent")
+        if agent.kind in {"orchestrator", "worker"}:
+            # Workers run `jira2pr validate-artifact` and tests; the
+            # orchestrator runs `jira2pr next`/`record`/`run`.
+            tools.add("execute")
         if agent.kind == "orchestrator":
             tools.add("agent")
             tools.add("plan")
+        if agent.kind == "supervisor":
+            tools.discard("edit")
         return sorted(tools)
 
     def _assemble_agents(self, registry: CanonicalRegistry, writer: FileWriter) -> None:
         models = registry.platform_models(self.name)
         for agent in registry.agents:
             model = models[agent.slug]
-            body = self.substitute(registry.agent_body(agent.slug))
+            body = render_role_body(
+                registry,
+                agent,
+                self.substitute,
+                self.TEMPLATE_VARS["CORE_DIR"],
+            )
             binding = registry.workers.get(agent.slug)
 
             lines: list[str] = ["---"]
@@ -107,64 +131,76 @@ class CopilotAssembler(PlatformAssembler):
 
     def _assemble_prompts(self, registry: CanonicalRegistry, writer: FileWriter) -> None:
         for workflow in sorted(registry.workflows.values(), key=lambda w: w.name):
-            content = self._render_workflow_prompt(workflow, registry)
-            writer.put(f"{self.GITHUB_PREFIX}/prompts/{workflow.name}.prompt.md", content)
+            writer.put(
+                f"{self.GITHUB_PREFIX}/prompts/{workflow.name}.prompt.md",
+                self._render_workflow_prompt(workflow, registry, steps=False),
+            )
+            writer.put(
+                f"{self.GITHUB_PREFIX}/prompts/{workflow.name}-steps.prompt.md",
+                self._render_workflow_prompt(workflow, registry, steps=True),
+            )
 
         writer.put(f"{self.GITHUB_PREFIX}/prompts/resume.prompt.md", self._render_resume_prompt(registry))
         writer.put(f"{self.GITHUB_PREFIX}/prompts/status.prompt.md", self._render_status_prompt(registry))
 
-    def _render_workflow_prompt(self, workflow: WorkflowSpec, registry: CanonicalRegistry) -> str:
+    def _render_workflow_prompt(
+        self,
+        workflow: WorkflowSpec,
+        registry: CanonicalRegistry,
+        *,
+        steps: bool,
+    ) -> str:
         core_dir = self.TEMPLATE_VARS["CORE_DIR"]
-        agents_dir = self.TEMPLATE_VARS["AGENTS_DIR"]
-        lines = ["---"]
-        lines.append(f'description: "Run the {workflow.name} workflow end-to-end from a JIRA ticket."')
-        lines.append('agent: "orchestrator"')
-        lines.append('argument-hint: "JIRA ticket key (e.g., PROJ-123) or URL"')
-        lines.append("---")
-        lines.append("")
-        lines.append(f"# /{workflow.name}")
-        lines.append("")
-        lines.append(
-            f"Execute the `{workflow.name}` workflow defined in "
-            f"`{core_dir}/workflows/{workflow.name}.workflow.yaml`, starting from `{workflow.initial_state}`."
-        )
-        lines.append("")
-        lines.append("## States")
-        lines.append("")
-        lines.append("| State | Worker | Success Criteria | Max Attempts |")
-        lines.append("|-------|--------|-------------------|---------------|")
-        for state in workflow.states.values():
-            if state.terminal:
-                lines.append(f"| `{state.name}` | — | terminal (outcome: {state.outcome}) | — |")
-                continue
-            attempts = (
-                state.max_attempts
-                if state.max_attempts is not None
-                else registry.execution_policy.default_max_attempts
+        name = f"{workflow.name}-steps" if steps else workflow.name
+        if steps:
+            description = (
+                f"Run the {workflow.name} workflow step by step with visible sub-agents."
             )
-            if state.budget is not None:
-                attempts = f"shared `{state.budget}` ({workflow.budgets[state.budget]})"
-            if state.kind == "verification":
-                lines.append(f"| `{state.name}` | — (deterministic verification) | — | {attempts} |")
-                continue
-            lines.append(
-                f"| `{state.name}` | `{state.worker}` | `{state.success_criteria}` | {attempts} |"
-            )
-        lines.append("")
-        lines.append(
-            "For each non-terminal state with a worker: invoke the named worker agent. Unless the "
-            "state sets `validation.supervisor: false`, invoke `supervisor` to evaluate its output "
-            "against the state's success criteria. For a "
-            "verification state (no worker): run the project's test and lint commands and treat a "
-            "zero exit code as success; on failure, route back to `implement` with the output as "
-            f"feedback (see `{agents_dir}/instructions/workflow-protocol.instructions.md` for the full "
-            f"protocol and `{core_dir}/artifacts/` for artifact schemas). Persist the outcome to "
-            f"`{core_dir}/state/<TICKET-KEY>.yaml` before transitioning to the next state."
-        )
+        else:
+            description = f"Run the {workflow.name} workflow headless from a JIRA ticket."
+        lines = [
+            "---",
+            f'description: "{description}"',
+            'agent: "orchestrator"',
+            'argument-hint: "JIRA ticket key (e.g., PROJ-123) or URL"',
+            "---",
+            "",
+            f"# /{name}",
+            "",
+        ]
+        if steps:
+            lines += [
+                f"Run the `{workflow.name}` workflow for the given ticket in **Steps** mode:",
+                "",
+                f"1. `jira2pr next <TICKET-KEY> --workflow {workflow.name}` prints the next step as JSON.",
+                "2. Invoke the named sub-agent with `message` verbatim (for `evaluate`, save the",
+                "   supervisor's reply to `decision_file`).",
+                "3. `jira2pr record <TICKET-KEY>` validates and records the step.",
+                "",
+                "Repeat until the action is `done`, then report the final status.",
+            ]
+        else:
+            lines += [
+                f"Run the `{workflow.name}` workflow for the given ticket in **Delegate** mode:",
+                "",
+                "```bash",
+                f"jira2pr run {workflow.name} <TICKET-KEY>",
+                "```",
+                "",
+                "Report the final status and history it prints.",
+            ]
+        lines += ["", *render_states_table(workflow, registry)]
+        lines += [
+            "",
+            (
+                f"Workflow definition: `{core_dir}/workflows/{workflow.name}.workflow.yaml`. "
+                f"State: `{core_dir}/state/<TICKET-KEY>.yaml`. The jira2pr executor owns every "
+                "transition, retry and validation; never decide them yourself."
+            ),
+        ]
         return "\n".join(lines) + "\n"
 
     def _render_resume_prompt(self, registry: CanonicalRegistry) -> str:
-        core_dir = self.TEMPLATE_VARS["CORE_DIR"]
         workflow_names = ", ".join(f"`{w}`" for w in sorted(registry.workflows))
         lines = [
             "---",
@@ -175,13 +211,15 @@ class CopilotAssembler(PlatformAssembler):
             "",
             "# /resume",
             "",
-            (f"Load `{core_dir}/state/<TICKET-KEY>.yaml`, determine `workflow` and `current_state`, "
-            f"and continue executing from there. Supported workflows: {workflow_names}."),
+            (
+                "Resume the ticket's workflow. In Delegate mode run `jira2pr resume <TICKET-KEY>`. "
+                "If the user asked for Steps mode, continue the `jira2pr next` / `jira2pr record` loop. "
+                f"Supported workflows: {workflow_names}."
+            ),
         ]
         return "\n".join(lines) + "\n"
 
     def _render_status_prompt(self, registry: CanonicalRegistry) -> str:
-        core_dir = self.TEMPLATE_VARS["CORE_DIR"]
         lines = [
             "---",
             'description: "Report the current status of a workflow without executing anything."',
@@ -191,9 +229,10 @@ class CopilotAssembler(PlatformAssembler):
             "",
             "# /status",
             "",
-            (f"Read `{core_dir}/state/<TICKET-KEY>.yaml` (read-only) and report `workflow`, "
-            "`current_state`, `status`, `retry_counts`, and `history`. Do not invoke any "
-            "worker or modify state."),
+            (
+                "Run `jira2pr status <TICKET-KEY>` and summarize `workflow`, `current_state`, "
+                "`status`, retry counts, escalations and history. Do not run any step or modify state."
+            ),
         ]
         return "\n".join(lines) + "\n"
 
@@ -223,6 +262,12 @@ class CopilotAssembler(PlatformAssembler):
             "---",
             "",
             "# Workflow Protocol",
+            "",
+            ("The jira2pr executor applies this protocol: transitions, retries and budgets are "
+            "computed in Python (`jira2pr run`, or `jira2pr next` / `jira2pr record` in Steps "
+            "mode). Agents never apply transitions themselves. Structure is validated "
+            "deterministically (`jira2pr validate-artifact`, `jira2pr verify-implementation`) "
+            "before the supervisor judges meaning."),
             "",
             (f"Every state has bounded retries (default max attempts: {policy.default_max_attempts}). "
             f"Exhausting retries **{policy.on_exhaustion}s** the workflow rather than looping forever."),

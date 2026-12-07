@@ -31,6 +31,16 @@ Produce a structured outcome containing:
 }
 ```
 
+## What You Judge
+
+jira2pr checks structure deterministically before you run: required
+sections, YAML and JSON shape, verdict and action blocks, and plan file
+paths. Judge meaning only, against the success criteria you are given. Do
+not fail an artifact for formatting, section order, or wording.
+
+Reply with exactly one JSON object matching the output schema, with no prose
+and no code fence.
+
 ## Evaluation Principles
 
 - Validate against the provided success criteria.

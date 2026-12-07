@@ -16,6 +16,9 @@ from runtime.logging_config import get_logger
 
 logger = get_logger("workflow.task_scope")
 
+# Written by jira2pr itself while an agent runs; never an agent's edit.
+RUNTIME_DATA_PREFIXES = (".jira2pr/logs/", ".jira2pr/context/", ".jira2pr/state/")
+
 
 @dataclass(frozen=True)
 class ScopeSnapshot:
@@ -27,7 +30,7 @@ class ScopeSnapshot:
 
 def capture_scope(repo_root: Path) -> ScopeSnapshot:
     root = repo_root.resolve()
-    contents = {rel: _read(root / rel) for rel in _changed_paths(root)}
+    contents = {rel: _read(root / rel) for rel in changed_paths(root)}
     return ScopeSnapshot(repo_root=root, contents=contents)
 
 
@@ -41,8 +44,12 @@ def revert_out_of_scope(snapshot: ScopeSnapshot, allowed: set[Path]) -> list[str
     root = snapshot.repo_root
     allowed_rel = {_relative(root, path) for path in allowed}
 
-    current = _changed_paths(root)
-    candidates = (set(snapshot.contents) | current) - allowed_rel
+    current = changed_paths(root)
+    candidates = {
+        rel
+        for rel in (set(snapshot.contents) | current) - allowed_rel
+        if not rel.startswith(RUNTIME_DATA_PREFIXES)
+    }
 
     reverted: list[str] = []
     for rel in sorted(candidates):
@@ -64,7 +71,7 @@ def revert_out_of_scope(snapshot: ScopeSnapshot, allowed: set[Path]) -> list[str
     return reverted
 
 
-def _changed_paths(root: Path) -> set[str]:
+def changed_paths(root: Path) -> set[str]:
     result = subprocess.run(
         ["git", "-C", str(root), "status", "--porcelain", "-z", "--untracked-files=all"],
         capture_output=True,

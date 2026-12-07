@@ -2,7 +2,7 @@
 
 ## Overview
 
-`jira2pr` is a multi-agent framework for AI-assisted feature development. It reads a JIRA ticket, then plans, implements, reviews, and submits a Pull Request, with developer supervision at every step. It runs on GitHub Copilot (agent-driven, `--platform copilot`) or on a Python runtime that uses LiteLLM and Aider (runtime-driven, `--platform runtime`). Its audience is developers who want AI agents to build features in a JIRA-tracked, git-based workflow.
+`jira2pr` is a multi-agent framework for AI-assisted feature development. It reads a JIRA ticket, then plans, implements, reviews, and submits a Pull Request, with developer supervision at every step. A Python workflow executor drives every run and executes each role through an agent CLI driver (GitHub Copilot CLI or Claude Code), with any local or remote model per role. Install shells exist for Copilot (`--platform copilot`), Claude Code (`--platform claude`) and headless use (`--platform runtime`). Its audience is developers who want AI agents to build features in a JIRA-tracked, git-based workflow.
 
 ## Code Style
 
@@ -18,12 +18,12 @@
 - Project type: Python package (`engine/`) plus canonical definitions (`canonical/`). The canonical definitions are compiled into platform-specific output. This is not a standalone application.
 - Key directories:
   - `canonical/` — Platform-agnostic source of truth for agents, workflows, artifact schemas, capabilities, and state templates. **Edit here, not in generated output.**
-  - `engine/compiler/` — `assembler` package. Validates canonical definitions and renders platform output (`assembler/platforms/copilot.py`, `runtime.py`).
-  - `engine/runtime/` — Workflow engine (`workflow/`), LLM backends (`backends/`), integrations for git, GitHub, and JIRA (`integrations/`), and artifact validation (`artifacts/`).
-  - `engine/jira2pr/` — CLI entry point (`jira2pr init|check|run|resume|status|list|clear-cache`).
+  - `engine/compiler/` — `assembler` package. Validates canonical definitions and renders platform output (`assembler/platforms/copilot.py`, `claude.py`, `runtime.py`).
+  - `engine/runtime/` — Workflow engine (`workflow/`), agent-CLI drivers (`drivers/`), the role backend that builds prompts (`backends/`), integrations for git, GitHub, and JIRA (`integrations/`), and artifact validation (`artifacts/`).
+  - `engine/jira2pr/` — CLI entry point (`jira2pr init|check|run|resume|next|record|validate-artifact|verify-implementation|status|list|clear-cache`).
   - `engine/tests/` — Unit tests (pytest). `conftest.py` loads `canonical/` from the repo root.
   - `docs/` — Architecture notes (`platform-strategy.md`).
-  - `.github/` and `.jira2pr/` — Generated output for Copilot and the platform-neutral core. Do not hand-edit; regenerate with `jira2pr init`.
+  - `.github/` and `.jira2pr/` — Generated output for Copilot and the platform-neutral core. Do not hand-edit; regenerate with `jira2pr init` (then restore the hand-written part of this file above the `AGENTS_SECTION:AUTO_GENERATED` marker).
 
 ## Build and Test
 
@@ -56,7 +56,7 @@ pytest tests/ -q
 
 - All canonical definitions live in `canonical/`. Never edit generated output (`.github/`, `.jira2pr/`, `AGENTS.md`) directly; edit the source and re-run `jira2pr init`.
 - Commit messages follow [Conventional Commits](https://www.conventionalcommits.org/). See `.github/instructions/commit-conventions.instructions.md`.
-- Workflow semantics must stay independent of the execution platform (Copilot, Aider, or future platforms). Platform differences belong in the platform shell.
+- Workflow semantics must stay independent of the execution platform and driver (Copilot, Claude Code, or future ones). Platform differences belong in the install shell; CLI differences belong in a driver (`engine/runtime/drivers/`).
 - Keep the `AGENTS_SECTION:AUTO_GENERATED` block in this file intact. It is managed by `jira2pr`.
 - Runtime data (workflow state under `.jira2pr/state/`, artifacts under `.jira2pr/artifacts/`) is never written by the compiler.
 
@@ -64,14 +64,14 @@ pytest tests/ -q
 
 - Python 3.10+ (3.11 recommended, per `.python-version`)
 - `uv` for `make install`, `make test`, and `make lint`
-- Runtime dependencies (`engine/pyproject.toml`): `PyYAML`, `aider`, `litellm`, `mcp`, `tree-sitter`, `tree-sitter-language-pack`
+- Runtime dependencies (`engine/pyproject.toml`): `PyYAML`
 - Dev dependencies (`engine/pyproject.toml` dependency group `dev`): `pytest`, `ruff`
 - External CLIs and services:
   - `git`
   - `gh` (GitHub CLI), used for PR operations
   - JIRA REST API access
   - Bitbucket or GitHub API access for PR creation
-  - Model-provider credentials for the runtime platform (models are listed in `canonical/platform-extras/runtime/models.yaml`)
+  - An agent CLI for headless runs: `copilot` (GitHub Copilot CLI) and/or `claude` (Claude Code), logged in. Role models and local endpoints are set in `canonical/execution.yaml` / `.jira2pr/config/execution.yaml`
 
 ## Environment
 
@@ -92,12 +92,12 @@ Copy `.env.example` to `.env` at the project root and never commit it. The runti
 
 Agents in this project execute **workflows**, deterministic state machines defined in `.jira2pr/workflows/*.workflow.yaml` (for example, `feature`). Each state defines its worker, consumed and produced artifacts, success criteria, retry policy, and transitions.
 
-Workflow execution depends on the platform:
+The jira2pr executor owns every workflow: transitions, retry budgets, artifact validation, implementation checks, git and pull-request actions, and state. It runs in one of two ways:
 
-1. **Agent-driven platforms** such as Copilot and OpenCode use the **orchestrator** agent. It invokes the worker for the current state, asks the **supervisor** to evaluate the result, applies the workflow-defined transition, and persists state.
-2. **Runtime-driven platforms** such as Aider do not use an orchestrator agent. The jira2pr runtime invokes workers and the **supervisor**, applies workflow-defined transitions, and persists state.
+1. **Headless** (`jira2pr run <workflow> <TICKET-KEY>`): the executor runs each role itself through the agent CLI configured in `.jira2pr/config/execution.yaml` (Copilot CLI or Claude Code, with any local or remote model per role).
+2. **Step protocol** (IDE agent sessions): the **orchestrator** agent runs `jira2pr next <TICKET-KEY>`, invokes the sub-agent it names with the given message, then runs `jira2pr record <TICKET-KEY>`. The executor validates and records each step.
 
-The **supervisor** has the same role in both models: evaluate completed worker output against the state's success criteria and return `success`, `failure`, or `escalate`. It does not define the next state; transitions come from the workflow YAML.
+Deterministic checks run before any LLM judgment: `jira2pr validate-artifact` for artifacts and `jira2pr verify-implementation` for code changes. The **supervisor** then judges meaning only, against the state's success criteria, and returns `success`, `failure`, or `escalate`. It does not define the next state; transitions come from the workflow YAML.
 
 Workflow state is the single source of truth and lives at `.jira2pr/state/<TICKET-KEY>.yaml`, independent of the execution platform. Artifacts produced during execution (`requirements.md`, `plan.yaml`, `review.md`, etc.) are stored under `.jira2pr/artifacts/<TICKET-KEY>/`.
 
@@ -121,7 +121,7 @@ The state file is committed with the workflow changes so execution can resume ac
 | Agent | Kind | Model | Artifact |
 |-------|------|-------|----------|
 | **orchestrator** | orchestrator | `GPT-5.6 Luna (copilot)` | — |
-| **supervisor** | supervisor | `GPT-5.6 Luna (copilot)` | — |
+| **supervisor** | supervisor | `GPT-5.6 Luna (copilot)` | `supervisor.schema.json` |
 | **jira-reader** | worker | `GPT-5.6 Luna (copilot)` | `requirements-schema.md` |
 | **researcher** | worker | `GPT-5.6 Luna (copilot)` | `decision-schema.md` |
 | **planner** | worker | `Claude Sonnet 5.5 (copilot)` | `plan.schema.yaml` |

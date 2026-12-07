@@ -103,6 +103,5 @@ history: []
 # Examples:
 # metadata:
 #   workflow_version: 1
-#   runtime: aider
-#   model: qwen2.5-coder:30b
+#   pr_number: 42
 metadata: {}

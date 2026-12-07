@@ -112,7 +112,11 @@ states:
       - review.md
     produces:
       - pr-description.md
-
+    # pr-description.md is validated deterministically (sections and the
+    # pr-actions block); the state succeeds when git.commit, git.push and
+    # pr.create/pr.update succeed. No supervisor judgment is needed.
+    validation:
+      supervisor: false
     transitions:
       success: done
       failure: submit

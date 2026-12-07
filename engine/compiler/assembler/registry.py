@@ -50,6 +50,7 @@ class CanonicalRegistry:
     execution_policy: ExecutionPolicy | None = None
     capabilities: dict[str, CapabilitySpec] = field(default_factory=dict)
     project_instructions_tpl: str = ""
+    execution_defaults: dict = field(default_factory=dict)
     warnings: list[str] = field(default_factory=list)
 
     # ------------------------------------------------------------------
@@ -70,6 +71,7 @@ class CanonicalRegistry:
         reg._load_shared()
         reg.capabilities = parse_capabilities(canonical_dir / "capabilities.yaml")
         reg.project_instructions_tpl = (canonical_dir / "project-instructions.md").read_text()
+        reg.execution_defaults = load_yaml(canonical_dir / "execution.yaml") or {}
         return reg
 
     # ------------------------------------------------------------------
@@ -116,11 +118,15 @@ class CanonicalRegistry:
         return path.read_text()
 
     def artifact_schema_files(self) -> list[Path]:
-        """List all artifact schema markdown/yaml files (excludes REGISTRY.md)."""
+        """List all artifact schema markdown/yaml/json files (excludes REGISTRY.md)."""
         d = self.canonical_dir / "artifacts"
         if not d.is_dir():
             return []
-        return sorted(p for p in itertools.chain(d.glob("*.md"), d.glob("*.yaml")) if p.name != "REGISTRY.md")
+        return sorted(
+            p
+            for p in itertools.chain(d.glob("*.md"), d.glob("*.yaml"), d.glob("*.json"))
+            if p.name != "REGISTRY.md"
+        )
 
     def artifact_schema_body(self, filename: str) -> str:
         path = self.canonical_dir / "artifacts" / filename
@@ -143,6 +149,12 @@ class CanonicalRegistry:
         """Return the .env.example path, or None."""
         p = self.canonical_dir / ".env.example"
         return p if p.is_file() else None
+
+    def driver_models(self, driver: str) -> dict[str, str]:
+        """Return the role -> model map for an agent-CLI driver."""
+        drivers = self.execution_defaults.get("drivers") or {}
+        models = (drivers.get(driver) or {}).get("models") or {}
+        return {str(role): str(model) for role, model in models.items()}
 
     def platform_models(
         self,

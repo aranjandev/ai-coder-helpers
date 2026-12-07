@@ -1,0 +1,25 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Supervisor decision",
+  "type": "object",
+  "properties": {
+    "outcome": {
+      "type": "string",
+      "enum": ["success", "failure", "escalate"]
+    },
+    "reason": {
+      "type": "string"
+    },
+    "feedback": {
+      "type": "string",
+      "description": "What the worker must fix. Required when outcome is failure."
+    },
+    "violations": {
+      "type": "array",
+      "items": {"type": "string"},
+      "description": "Success-criteria labels that are not satisfied."
+    }
+  },
+  "required": ["outcome", "reason", "feedback", "violations"],
+  "additionalProperties": false
+}

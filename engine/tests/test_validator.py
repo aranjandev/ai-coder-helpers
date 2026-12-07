@@ -123,13 +123,22 @@ def test_unknown_capability_rejected():
 
 def test_missing_agent_model_for_platform_rejected(monkeypatch):
     reg = _load()
-    models = reg.platform_models("runtime")
+    models = reg.platform_models("copilot")
     models.pop("coder")
     monkeypatch.setattr(CanonicalRegistry, "platform_models", lambda self, platform: models)
 
     with pytest.raises(CanonicalValidationError) as exc_info:
-        validate(reg, "runtime")
+        validate(reg, "copilot")
     assert any("models.coder" in e for e in exc_info.value.errors)
+
+
+def test_missing_driver_model_rejected():
+    reg = _load()
+    del reg.execution_defaults["drivers"]["claude-code"]["models"]["reviewer"]
+
+    with pytest.raises(CanonicalValidationError) as exc_info:
+        validate(reg, "runtime")
+    assert any("drivers.claude-code.models.reviewer" in e for e in exc_info.value.errors)
 
 
 def test_blank_agent_model_for_platform_rejected(monkeypatch):

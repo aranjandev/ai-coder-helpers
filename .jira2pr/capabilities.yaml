@@ -8,8 +8,8 @@
 # Examples:
 #
 #   jira
-#       -> .jira2pr/runtime/integrations/jira.py      (Copilot package)
-#       -> runtime.integrations.jira                  (Aider runtime)
+#       -> .jira2pr/runtime/integrations/jira.py      (generated package)
+#       -> runtime.integrations.jira                  (installed jira2pr)
 #       -> Jira MCP server                            (future platform)
 #
 # Binding kinds:

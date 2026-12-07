@@ -260,55 +260,65 @@ def validate(
         raise CanonicalValidationError(errors)
 
 
+KNOWN_DRIVERS = ("copilot-cli", "claude-code")
+
+
 def _check_platform_models(
     registry: CanonicalRegistry,
     platform: str,
     errors: list[str],
 ) -> None:
-    """Validate agent-to-model mappings for the selected platform."""
+    """Validate driver model maps and, when present, platform frontmatter models."""
+
+    roles = {
+        agent.slug
+        for agent in registry.agents
+        if agent.kind != "orchestrator"
+    }
+
+    drivers = registry.execution_defaults.get("drivers") or {}
+    for driver in KNOWN_DRIVERS:
+        models = registry.driver_models(driver) if driver in drivers else {}
+        for slug in sorted(roles):
+            model = models.get(slug)
+            if not isinstance(model, str) or not model.strip():
+                errors.append(
+                    f"execution.yaml: drivers.{driver}.models.{slug}: "
+                    f"no model configured for role '{slug}'"
+                )
+
+    strategy = registry.execution_defaults.get("implement_strategy", "plan")
+    if strategy not in {"plan", "task"}:
+        errors.append(
+            f"execution.yaml: implement_strategy must be 'plan' or 'task', got {strategy!r}"
+        )
 
     try:
         models = registry.platform_models(platform)
-
     except (
         FileNotFoundError,
         ValueError,
+        TypeError,
     ) as exc:
         errors.append(
             f"platform-extras/{platform}/models.yaml: {exc}"
         )
         return
 
-    if platform == "runtime":
-        required_agents = {
-            agent.slug
-            for agent in registry.agents
-            if agent.kind != "orchestrator"
-        }
-    else:
-        required_agents = {
-            agent.slug
-            for agent in registry.agents
-        }
-        
-    configured_agents = set(models)
+    if not models:
+        # Platforms without an interactive shell (runtime) have no frontmatter models.
+        return
 
-    missing = sorted(
-        required_agents - configured_agents
-    )
+    required_agents = {agent.slug for agent in registry.agents}
 
-    for slug in missing:
+    for slug in sorted(required_agents - set(models)):
         errors.append(
             f"platform-extras/{platform}/models.yaml: "
             f"models.{slug}: no model configured for agent '{slug}'"
         )
 
-    # Catch blank mappings as well as missing keys.
-    for slug in sorted(
-        required_agents & configured_agents
-    ):
+    for slug in sorted(required_agents & set(models)):
         model = models.get(slug)
-
         if not isinstance(model, str) or not model.strip():
             errors.append(
                 f"platform-extras/{platform}/models.yaml: "

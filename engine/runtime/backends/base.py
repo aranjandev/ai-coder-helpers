@@ -1,4 +1,10 @@
-"""Abstract interface for LLM-backed agent execution."""
+"""Executor-facing interface for running workflow roles.
+
+The executor and invokers describe *what* a role must do; an
+``AgentBackend`` decides *how* it runs. ``DriverBackend`` runs roles through
+agent CLIs (Copilot CLI, Claude Code); ``MockBackend`` is the offline test
+double.
+"""
 
 from __future__ import annotations
 
@@ -6,92 +12,71 @@ from abc import ABC, abstractmethod
 from pathlib import Path
 
 
-class BackendInvocationError(RuntimeError):
-    """A backend call failed at run time (timeout, process exit, provider error).
-
-    The workflow runtime treats this as a failed worker attempt, so it counts
-    against the state's retry budget. Precondition or configuration errors
-    should use a different exception type so they still stop the run.
-    """
-
-
-class LLMBackend(ABC):
-    """Execution backend used by the Jira2PR workflow runtime."""
+class AgentBackend(ABC):
+    """Run workflow roles."""
 
     @abstractmethod
     def produce_artifact(
         self,
         *,
-        model: str,
+        role: str,
+        instructions: Path,
         read_files: list[Path],
         output_file: Path,
         repo_root: Path,
-        map_tokens: int | None = None,
+        extra_tools: frozenset[str] = frozenset(),
     ) -> None:
-        """Produce a workflow artifact."""
+        """Write one workflow artifact to ``output_file``."""
 
     @abstractmethod
     def produce_structured(
         self,
         *,
-        model: str,
+        role: str,
+        instructions: Path,
         read_files: list[Path],
         output_file: Path,
         repo_root: Path,
-        map_tokens: int | None = None,
+        json_schema: dict,
     ) -> None:
-        """Produce structured machine-readable output."""
+        """Write a JSON object matching ``json_schema`` to ``output_file``."""
 
     @abstractmethod
     def edit_repository(
         self,
         *,
-        model: str,
+        role: str,
+        instructions: Path,
         read_files: list[Path],
         edit_files: list[Path],
         repo_root: Path,
-        map_tokens: int | None = None,
+        brief: str = "",
     ) -> None:
-        """Modify repository files."""
-
-    @abstractmethod
-    def repair_repository(
-        self,
-        *,
-        model: str,
-        read_files: list[Path],
-        edit_files: list[Path],
-        repo_root: Path,
-        test_command: str,
-        lint_command: str,
-        map_tokens: int | None = None,
-    ) -> None:
-        """Repair repository changes using verification feedback."""
+        """Edit the given repository files. ``brief`` describes the work."""
 
     def fix_repository(
         self,
         *,
-        model: str,
+        role: str,
+        instructions: Path,
         read_files: list[Path],
         edit_files: list[Path],
         repo_root: Path,
         test_command: str,
         lint_command: str,
-        map_tokens: int | None = None,
+        brief: str = "",
     ) -> None:
-        """Apply one fix attempt guided by feedback in ``read_files``.
+        """Fix failing tests or lint, guided by feedback in ``read_files``.
 
-        The engine calls this on a state re-entry that carries failure
-        feedback (e.g. failing tests), and then re-runs verification itself.
-        The engine owns the attempt budget, so a backend performs one attempt
-        per call. Backends may override this to run their own in-session
-        test loop. By default it is a plain edit attempt.
+        The executor re-verifies afterwards and owns the attempt budget, so a
+        backend performs one attempt per call.
         """
 
         self.edit_repository(
-            model=model,
+            role=role,
+            instructions=instructions,
             read_files=read_files,
             edit_files=edit_files,
             repo_root=repo_root,
-            map_tokens=map_tokens,
+            brief=brief,
         )

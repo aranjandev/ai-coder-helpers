@@ -1,7 +1,8 @@
 # Execution policy — cross-cutting rules the runtime applies to every workflow.
 #
-# These rules are platform-neutral: both the Copilot supervisor and the Aider
-# workflow executor must honor them identically.
+# These rules are platform-neutral: the jira2pr workflow executor applies them
+# identically whether it runs every agent itself (`jira2pr run`) or an IDE
+# orchestrator relays steps (`jira2pr next` / `jira2pr record`).
 
 execution_policy:
 

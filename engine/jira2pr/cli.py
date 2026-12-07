@@ -1,28 +1,28 @@
 """jira2pr CLI - assemble platform packages and drive workflow execution.
 
 Subcommands:
-    init         Generate a platform-specific Jira2PR package.
-    check        Dry-run init; exit 1 if generated output would change.
-    run          Start a workflow for a ticket using the Jira2PR runtime.
-    resume       Resume an in-progress workflow from persisted state.
-    status       Show the status of a workflow.
-    list         List all known workflow states in a target repository.
-    clear-cache  Remove cached artifacts and state for a ticket.
+    init                   Generate a platform package (install shell + .jira2pr/).
+    check                  Dry-run init; exit 1 if generated output would change.
+    run                    Start a workflow; the executor runs every agent.
+    resume                 Resume an in-progress workflow from persisted state.
+    next                   Step protocol: print the next agent step as JSON.
+    record                 Step protocol: validate and record the step's result.
+    validate-artifact      Normalize and validate one workflow artifact.
+    verify-implementation  Check scope, plan coverage, tests and lint.
+    status                 Show the status of a workflow.
+    list                   List all known workflow states in a target repository.
+    clear-cache            Remove cached artifacts and state for a ticket.
 
-Platform targets:
-    runtime  Jira2PR runtime-driven execution. This is the default.
-    copilot  GitHub Copilot agent-driven execution.
-
-Runtime execution uses the composite Jira2PR backend:
-
-    content generation   -> LiteLLM
-    structured output    -> LiteLLM
-    repository editing   -> Aider
+Platforms are install shells: ``copilot`` (.github/), ``claude`` (.claude/)
+and ``runtime`` (headless, AGENTS.md only). Every platform can run workflows.
+Each role runs through the agent-CLI driver configured in
+``.jira2pr/config/execution.yaml`` (``copilot-cli`` or ``claude-code``).
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 from pathlib import Path
 
@@ -30,12 +30,13 @@ from assembler.platforms import PLATFORMS
 from assembler.registry import CanonicalRegistry
 from assembler.validator import CanonicalValidationError, validate
 from assembler.writer import FileWriter
+
 from runtime.logging_config import get_logger, setup_logging
 
 logger = get_logger("cli")
 
 DEFAULT_PLATFORM = "runtime"
-DEFAULT_BACKEND = "jira2pr"
+DRIVER_CHOICES = ["copilot-cli", "claude-code", "mock"]
 
 
 def _default_canonical_dir() -> Path:
@@ -183,40 +184,30 @@ def cmd_check(
 
 
 def _make_backend(
-    name: str,
+    project,
+    driver: str | None,
+    target_dir: Path,
 ):
-    """Create a workflow execution backend.
+    """Create the backend that runs workflow roles.
 
-    The normal Jira2PR backend is composite:
-
-        produce_artifact()   -> LiteLLM
-        produce_structured() -> LiteLLM
-        edit_repository()    -> Aider
-
-    The mock backend remains available for testing.
+    ``driver`` overrides the default driver from execution.yaml for every
+    role. ``mock`` runs offline with canned output.
     """
 
-    if name == "mock":
+    if driver == "mock":
         from runtime.backends.mock import MockBackend
 
         return MockBackend()
 
-    if name == "jira2pr":
-        from runtime.backends.aider import AiderBackend
-        from runtime.backends.jira2pr import Jira2PRBackend
-        from runtime.backends.litellm_backend import LiteLLMBackend
+    from runtime.backends.driver_backend import DriverBackend
 
-        litellm_backend = LiteLLMBackend()
+    execution = project.execution
+    if driver is not None:
+        execution = execution.with_driver(driver)
 
-        aider_backend = AiderBackend()
-
-        return Jira2PRBackend(
-            litellm_backend=litellm_backend,
-            aider_backend=aider_backend,
-        )
-
-    raise SystemExit(
-        f"Unknown backend: {name}"
+    return DriverBackend(
+        execution,
+        log_dir=target_dir / ".jira2pr" / "logs" / "agents",
     )
 
 
@@ -259,8 +250,8 @@ def cmd_run(
     )
 
     logger.debug(
-        "Execution backend: %s",
-        args.backend,
+        "Driver override: %s",
+        args.driver,
     )
 
     try:
@@ -273,7 +264,9 @@ def cmd_run(
         )
 
         backend = _make_backend(
-            args.backend
+            project,
+            args.driver,
+            target_dir,
         )
 
         executor = WorkflowExecutor(
@@ -352,8 +345,8 @@ def cmd_resume(
     )
 
     logger.debug(
-        "Execution backend: %s",
-        args.backend,
+        "Driver override: %s",
+        args.driver,
     )
 
     try:
@@ -366,7 +359,9 @@ def cmd_resume(
         )
 
         backend = _make_backend(
-            args.backend
+            project,
+            args.driver,
+            target_dir,
         )
 
         executor = WorkflowExecutor(
@@ -404,6 +399,180 @@ def cmd_resume(
         )
 
         return 1
+
+
+def _json_logging(target_dir: Path, debug: bool) -> None:
+    """Log to a file and stderr so stdout carries only JSON."""
+
+    setup_logging(
+        log_dir=target_dir / ".jira2pr" / "logs",
+        log_level="DEBUG" if debug else "WARNING",
+        stream=sys.stderr,
+    )
+
+
+def _print_json(data: dict) -> None:
+    print(json.dumps(data, indent=2))
+
+
+def cmd_next(
+    args: argparse.Namespace,
+) -> int:
+    """Print the next step for an external orchestrator."""
+
+    from runtime.workflow.executor import WorkflowExecutor
+    from runtime.workflow.loader import RuntimeProject
+    from runtime.workflow.state_manager import StateManager
+
+    target_dir = Path(args.target_dir).resolve()
+    _json_logging(target_dir, args.debug)
+
+    try:
+        project = RuntimeProject.load(target_dir)
+        executor = WorkflowExecutor(project, _make_backend(project, None, target_dir))
+
+        if not StateManager(project.core_dir).exists(args.ticket):
+            if not args.workflow:
+                raise SystemExit(
+                    f"No workflow state for {args.ticket}. Pass --workflow to start one."
+                )
+            executor.create(args.workflow, args.ticket)
+
+        _print_json(executor.next_action(args.ticket))
+        return 0
+
+    except Exception as exc:
+        logger.exception("next failed")
+        _print_json({"action": "error", "error": str(exc)})
+        return 1
+
+
+def cmd_record(
+    args: argparse.Namespace,
+) -> int:
+    """Validate, evaluate and record the current step."""
+
+    from runtime.workflow.executor import WorkflowExecutor
+    from runtime.workflow.loader import RuntimeProject
+
+    target_dir = Path(args.target_dir).resolve()
+    _json_logging(target_dir, args.debug)
+
+    try:
+        project = RuntimeProject.load(target_dir)
+        executor = WorkflowExecutor(
+            project,
+            _make_backend(project, args.driver, target_dir),
+        )
+        _print_json(
+            executor.record(
+                args.ticket,
+                external_supervisor=args.supervisor == "external",
+            )
+        )
+        return 0
+
+    except Exception as exc:
+        logger.exception("record failed")
+        _print_json({"outcome": "error", "error": str(exc)})
+        return 1
+
+
+def _git_toplevel(start: Path) -> Path:
+    import subprocess
+
+    result = subprocess.run(
+        ["git", "-C", str(start), "rev-parse", "--show-toplevel"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if result.returncode == 0 and result.stdout.strip():
+        return Path(result.stdout.strip())
+    return start
+
+
+def cmd_validate_artifact(
+    args: argparse.Namespace,
+) -> int:
+    """Validate one artifact; print OK or the errors."""
+
+    from runtime.artifacts.normalizer import normalize_artifact
+    from runtime.artifacts.validator import ArtifactValidationError, validate_artifact
+
+    path = Path(args.path).resolve()
+    repo_root = (
+        Path(args.repo_root).resolve()
+        if args.repo_root
+        else _git_toplevel(path.parent if path.parent.is_dir() else Path.cwd())
+    )
+
+    try:
+        if args.fix and path.is_file() and normalize_artifact(path):
+            print(f"FIXED: removed wrapping from {path.name}")
+        validate_artifact(
+            path,
+            repo_root=repo_root,
+            check_plan_targets=not args.implemented,
+        )
+    except ArtifactValidationError as exc:
+        print(f"ERROR: {path.name}: {exc}")
+        return 1
+
+    print(f"OK: {path.name}")
+    return 0
+
+
+def cmd_verify_implementation(
+    args: argparse.Namespace,
+) -> int:
+    """Run the deterministic implementation checks and print a JSON report."""
+
+    from runtime.workflow.loader import RuntimeProject
+    from runtime.workflow.state_manager import StateManager
+    from runtime.workflow.verification import verify_implementation
+
+    target_dir = Path(args.target_dir).resolve()
+    _json_logging(target_dir, args.debug)
+
+    try:
+        project = RuntimeProject.load(target_dir)
+        ticket = args.ticket
+        if ticket is None:
+            in_progress = [
+                key
+                for key in _state_keys(project.state_dir())
+                if StateManager(project.core_dir).load(key).status == "active"
+            ]
+            if len(in_progress) != 1:
+                raise SystemExit(
+                    "Pass a ticket key: found "
+                    f"{len(in_progress)} in-progress workflows ({', '.join(in_progress) or 'none'})."
+                )
+            ticket = in_progress[0]
+
+        report = verify_implementation(
+            project,
+            ticket,
+            run_commands=not args.scope_only,
+        )
+        _print_json({"ticket": ticket, **report.to_dict()})
+        return 0 if report.passed else 1
+
+    except Exception as exc:
+        logger.exception("verify-implementation failed")
+        _print_json({"passed": False, "error": str(exc)})
+        return 1
+
+
+def _state_keys(state_dir: Path) -> list[str]:
+    if not state_dir.is_dir():
+        return []
+    return sorted(
+        path.stem
+        for path in state_dir.glob("*.yaml")
+        if not path.name.endswith(".template.yaml")
+    )
 
 
 def cmd_status(
@@ -881,15 +1050,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     p_run.add_argument(
-        "--backend",
-        default=DEFAULT_BACKEND,
-        choices=[
-            "jira2pr",
-            "mock",
-        ],
+        "--driver",
+        default=None,
+        choices=DRIVER_CHOICES,
         help=(
-            "Execution backend "
-            f"(default: {DEFAULT_BACKEND})."
+            "Run every role on this driver instead of the roles configured "
+            "in .jira2pr/config/execution.yaml. 'mock' runs offline."
         ),
     )
 
@@ -916,15 +1082,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     p_resume.add_argument(
-        "--backend",
-        default=DEFAULT_BACKEND,
-        choices=[
-            "jira2pr",
-            "mock",
-        ],
+        "--driver",
+        default=None,
+        choices=DRIVER_CHOICES,
         help=(
-            "Execution backend "
-            f"(default: {DEFAULT_BACKEND})."
+            "Run every role on this driver instead of the roles configured "
+            "in .jira2pr/config/execution.yaml. 'mock' runs offline."
         ),
     )
 
@@ -936,6 +1099,85 @@ def build_parser() -> argparse.ArgumentParser:
     p_resume.set_defaults(
         func=cmd_resume
     )
+
+    # --------------------------------------------------------------
+    # next / record (step protocol)
+    # --------------------------------------------------------------
+
+    p_next = sub.add_parser(
+        "next",
+        help="Print the next workflow step as JSON (for IDE orchestrators).",
+    )
+    p_next.add_argument("ticket")
+    p_next.add_argument(
+        "--workflow",
+        default=None,
+        help="Create the workflow state for this workflow if the ticket has none.",
+    )
+    p_next.add_argument("--target-dir", default=".")
+    p_next.set_defaults(func=cmd_next)
+
+    p_record = sub.add_parser(
+        "record",
+        help="Validate, evaluate and record the step returned by `next`.",
+    )
+    p_record.add_argument("ticket")
+    p_record.add_argument(
+        "--supervisor",
+        choices=["external", "driver"],
+        default="external",
+        help=(
+            "'external' (default): return an evaluate step for the orchestrator's "
+            "supervisor agent. 'driver': run the supervisor through the configured driver."
+        ),
+    )
+    p_record.add_argument("--driver", default=None, choices=DRIVER_CHOICES)
+    p_record.add_argument("--target-dir", default=".")
+    p_record.set_defaults(func=cmd_record)
+
+    # --------------------------------------------------------------
+    # validate-artifact / verify-implementation
+    # --------------------------------------------------------------
+
+    p_validate = sub.add_parser(
+        "validate-artifact",
+        help="Validate a workflow artifact (plan.yaml, review.md, ...).",
+    )
+    p_validate.add_argument("path")
+    p_validate.add_argument(
+        "--fix",
+        action="store_true",
+        help="First remove wrapping the validator can fix safely (outer fences, preamble).",
+    )
+    p_validate.add_argument(
+        "--repo-root",
+        default=None,
+        help="Repository root for plan.yaml path checks (default: git top level).",
+    )
+    p_validate.add_argument(
+        "--implemented",
+        action="store_true",
+        help="plan.yaml only: skip target existence checks after implementation started.",
+    )
+    p_validate.set_defaults(func=cmd_validate_artifact)
+
+    p_verify = sub.add_parser(
+        "verify-implementation",
+        help="Check plan scope, untouched tasks, tests and lint for a ticket.",
+    )
+    p_verify.add_argument(
+        "ticket",
+        nargs="?",
+        default=None,
+        help="Ticket key (default: the only in-progress workflow).",
+    )
+    p_verify.add_argument(
+        "--scope-only",
+        action="store_true",
+        help="Skip the test and lint commands.",
+    )
+    p_verify.add_argument("--target-dir", default=".")
+    p_verify.set_defaults(func=cmd_verify_implementation)
 
     # --------------------------------------------------------------
     # status

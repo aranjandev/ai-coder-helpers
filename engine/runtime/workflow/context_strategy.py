@@ -39,8 +39,6 @@ from runtime.workflow.evidence import (
 )
 from runtime.workflow.feedback import feedback_path
 from runtime.workflow.repository_context import (
-    RepositoryContextRequest,
-    TreeSitterRepositoryContextProvider,
     materialize_repository_context,
     repository_context_path,
 )
@@ -234,7 +232,7 @@ def _repository_context_files(
     state: StateSpec,
     ticket_key: str,
 ) -> list[Path]:
-    """Generate repository context for workers that need repository awareness."""
+    """Generate the repository file inventory for the planner."""
 
     if state.worker != "planner":
         return []
@@ -246,20 +244,13 @@ def _repository_context_files(
         context_dir=context_dir,
     )
 
-    provider = TreeSitterRepositoryContextProvider()
-
-    request = RepositoryContextRequest(
-        repo_root=repo_root,
-    )
-
     logger.info(
         "Generating repository context for worker '%s'",
         state.worker,
     )
 
     map_path = materialize_repository_context(
-        provider=provider,
-        request=request,
+        repo_root=repo_root,
         output_path=output_path,
     )
 

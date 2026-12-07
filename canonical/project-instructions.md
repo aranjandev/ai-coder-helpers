@@ -60,12 +60,12 @@
 
 Agents in this project execute **workflows**, deterministic state machines defined in `{{CORE_DIR}}/workflows/*.workflow.yaml` (for example, `feature`). Each state defines its worker, consumed and produced artifacts, success criteria, retry policy, and transitions.
 
-Workflow execution depends on the platform:
+The jira2pr executor owns every workflow: transitions, retry budgets, artifact validation, implementation checks, git and pull-request actions, and state. It runs in one of two ways:
 
-1. **Agent-driven platforms** such as Copilot and OpenCode use the **orchestrator** agent. It invokes the worker for the current state, asks the **supervisor** to evaluate the result, applies the workflow-defined transition, and persists state.
-2. **Runtime-driven platforms** such as Aider do not use an orchestrator agent. The jira2pr runtime invokes workers and the **supervisor**, applies workflow-defined transitions, and persists state.
+1. **Headless** (`jira2pr run <workflow> <TICKET-KEY>`): the executor runs each role itself through the agent CLI configured in `{{CORE_DIR}}/config/execution.yaml` (Copilot CLI or Claude Code, with any local or remote model per role).
+2. **Step protocol** (IDE agent sessions): the **orchestrator** agent runs `jira2pr next <TICKET-KEY>`, invokes the sub-agent it names with the given message, then runs `jira2pr record <TICKET-KEY>`. The executor validates and records each step.
 
-The **supervisor** has the same role in both models: evaluate completed worker output against the state's success criteria and return `success`, `failure`, or `escalate`. It does not define the next state; transitions come from the workflow YAML.
+Deterministic checks run before any LLM judgment: `jira2pr validate-artifact` for artifacts and `jira2pr verify-implementation` for code changes. The **supervisor** then judges meaning only, against the state's success criteria, and returns `success`, `failure`, or `escalate`. It does not define the next state; transitions come from the workflow YAML.
 
 Workflow state is the single source of truth and lives at `{{CORE_DIR}}/state/<TICKET-KEY>.yaml`, independent of the execution platform. Artifacts produced during execution (`requirements.md`, `plan.yaml`, `review.md`, etc.) are stored under `{{CORE_DIR}}/artifacts/<TICKET-KEY>/`.
 
