@@ -13,12 +13,14 @@ from assembler.registry import CanonicalRegistry
 from assembler.writer import FileWriter
 from runtime.backends.mock import DEFAULT_PLAN, MockBackend
 from runtime.drivers.base import AgentInvocationError
+from runtime.workflow.approval import ApprovalError
 from runtime.workflow.deviations import ScopeDecision
 from runtime.workflow.executor import (
     WorkflowExecutor,
     effective_iteration_cap,
     plan_task_count,
 )
+from runtime.workflow.feedback import feedback_path
 from runtime.workflow.loader import RuntimeProject
 from runtime.workflow.state_manager import StateManager
 
@@ -670,3 +672,110 @@ def test_step_protocol_flags_untouched_plan_tasks(project, fake_subprocess):
     assert result["outcome"] == "failure"
     assert "TEST1" in result["reason"]
     assert result["next_state"] == "implement"
+
+
+# ----------------------------------------------------------------------
+# Plan approval gate
+# ----------------------------------------------------------------------
+
+
+def _requirements_backend(approval_line: str | None) -> MockBackend:
+    metadata = f"\n## Ticket Metadata\n\n{approval_line}\n" if approval_line else ""
+    text = f"# Requirements\n{metadata}\n## Requirements\n\n- Add an example module.\n"
+    return MockBackend(artifact_responder=lambda name: text if name == "requirements.md" else None)
+
+
+def test_plan_approval_pauses_then_approve_and_resume_completes(project, fake_subprocess):
+    backend = _requirements_backend("- **Plan Approval Required:** Yes")
+    executor = WorkflowExecutor(project, backend)
+
+    state = executor.start("feature", "PROJ-40")
+    assert state.status == "awaiting_approval"
+    assert state.current_state == "implement"
+    assert [h["state"] for h in state.history] == ["jira-ingest", "plan"]
+    assert "edit_repository" not in [c["op"] for c in backend.calls]
+
+    # Resuming without approving must not continue.
+    assert executor.resume("PROJ-40").status == "awaiting_approval"
+
+    executor.approve("PROJ-40", approver="alice")
+    state = executor.resume("PROJ-40")
+    assert state.status == "completed"
+    assert state.metadata["approval"]["approved_by"] == "alice"
+    assert "plan-approval" in [h["state"] for h in state.history]
+
+
+def test_plan_approval_required_when_field_is_missing(project, fake_subprocess):
+    state = WorkflowExecutor(project, _requirements_backend(None)).start("feature", "PROJ-41")
+    assert state.status == "awaiting_approval"
+
+
+def test_plan_approval_not_required_is_recorded(project, fake_subprocess):
+    state = WorkflowExecutor(project, _requirements_backend("- Plan approval required: No")).start(
+        "feature", "PROJ-42"
+    )
+    assert state.status == "completed"
+    assert state.metadata["approval"]["mode"] == "not_required"
+
+
+def test_auto_approve_skips_the_pause_and_is_recorded(project, fake_subprocess):
+    executor = WorkflowExecutor(
+        project, _requirements_backend("- Plan approval required: Yes"), auto_approve=True
+    )
+    state = executor.start("feature", "PROJ-43")
+    assert state.status == "completed"
+    assert state.metadata["approval"]["mode"] == "auto"
+
+
+def test_plan_rejection_returns_to_plan_with_feedback(project, fake_subprocess):
+    backend = _requirements_backend("- Plan approval required: Yes")
+    executor = WorkflowExecutor(project, backend)
+    executor.start("feature", "PROJ-44")
+
+    with pytest.raises(ApprovalError):
+        executor.reject("PROJ-44", "  ")
+
+    state = executor.reject("PROJ-44", "Also cover the CLI.")
+    assert state.status == "active"
+    assert state.current_state == "plan"
+    assert state.retry_counts == {}
+    feedback = feedback_path(project.context_dir("PROJ-44"), "plan").read_text(encoding="utf-8")
+    assert "Also cover the CLI." in feedback
+
+    state = executor.resume("PROJ-44")
+    assert state.status == "awaiting_approval"
+    assert [h["state"] for h in state.history].count("plan") == 2
+
+
+def test_approve_requires_a_pending_approval(project, fake_subprocess):
+    executor = WorkflowExecutor(project, MockBackend())
+    executor.create("feature", "PROJ-45")
+    with pytest.raises(ApprovalError):
+        executor.approve("PROJ-45")
+
+
+def test_edited_plan_needs_approval_again(project, fake_subprocess):
+    executor = WorkflowExecutor(project, _requirements_backend("- Plan approval required: Yes"))
+    executor.start("feature", "PROJ-46")
+    executor.approve("PROJ-46")
+
+    plan = project.artifacts_dir("PROJ-46") / "plan.yaml"
+    plan.write_text(plan.read_text(encoding="utf-8") + "# edited\n", encoding="utf-8")
+
+    state = executor.resume("PROJ-46")
+    assert state.status == "awaiting_approval"
+    assert "changed after it was approved" in state.metadata["approval"]["reason"]
+
+
+def test_step_protocol_returns_await_approval(project, fake_subprocess):
+    key = "PROJ-47"
+    executor = WorkflowExecutor(project, _requirements_backend("- Plan approval required: Yes"))
+    executor.start("feature", key)
+
+    action = executor.next_action(key)
+    assert action["action"] == "await_approval"
+    assert action["artifact"].endswith("plan.yaml")
+    assert executor.next_action(key)["action"] == "await_approval"
+
+    executor.approve(key)
+    assert executor.next_action(key)["action"] != "await_approval"

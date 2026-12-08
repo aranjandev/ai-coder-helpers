@@ -180,6 +180,8 @@ Before starting a workflow, create a structured JIRA ticket. Use this template t
 
 **State tracking:** Workflow context is stored in a git-trackable state file (`.jira2pr/state/<TICKET-KEY>.yaml`). Only the runtime/orchestrator writes it; workers read it. Resume at any time with `/resume` or `jira2pr resume <TICKET>`; no work is lost.
 
+**Plan approval:** when the ticket says `Plan approval required: Yes` (or says nothing; the executor fails safe), the run stops after `plan` with status `awaiting_approval` (exit code 3). Review `.jira2pr/artifacts/<TICKET>/plan.yaml`, then run `jira2pr approve <TICKET>` and `jira2pr resume <TICKET>`. To request changes, run `jira2pr approve <TICKET> --reject --feedback "..."` and resume; the planner revises the plan. Use `--auto-approve` on `run`/`resume` for unattended runs.
+
 **Bounded retries:** Each state has a `max_attempts` budget, and the implement ⇄ run-tests ⇄ review loop shares an `implement-cycle` budget. Exhausting a budget escalates to `human-review` instead of looping forever.
 
 **Deterministic gates first:** every artifact is normalized and validated (`jira2pr validate-artifact`) before the supervisor sees it, and the supervisor judges meaning only. Workers run the same validator on their own output before returning, and every retry receives the previous attempt's feedback.

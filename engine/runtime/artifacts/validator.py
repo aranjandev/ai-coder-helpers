@@ -12,6 +12,10 @@ from pathlib import Path
 
 import yaml
 
+from runtime.workflow.approval import (
+    APPROVAL_FIELD_VALUES,
+    metadata_approval_value,
+)
 from runtime.workflow.review import (
     ReviewDecisionError,
     load_review_decision,
@@ -337,6 +341,21 @@ def validate_markdown_sections(path: Path, required: tuple[str, ...]) -> None:
         )
 
 
+def validate_plan_approval_field(path: Path) -> None:
+    """Reject an unrecognized ``Plan Approval Required`` value in Ticket Metadata.
+
+    The field is optional. When absent, the executor requires plan approval.
+    """
+
+    value = metadata_approval_value(path.read_text(encoding="utf-8"))
+
+    if value is not None and value.lower() not in APPROVAL_FIELD_VALUES:
+        raise ArtifactValidationError(
+            f"Ticket Metadata 'Plan Approval Required' must be Yes, No or "
+            f"Unspecified (found: {value!r})"
+        )
+
+
 def validate_review(path: Path) -> None:
     """Validate review.md's trailing review-verdict block.
 
@@ -377,6 +396,9 @@ def validate_artifact(
 
     if path.name in REQUIRED_SECTIONS:
         validate_markdown_sections(path, REQUIRED_SECTIONS[path.name])
+
+    if path.name == "requirements.md":
+        validate_plan_approval_field(path)
 
     if path.name == "pr-description.md":
         parse_pr_actions(path)

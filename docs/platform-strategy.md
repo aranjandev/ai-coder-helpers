@@ -218,6 +218,8 @@ not emit an orchestrator role body (`.jira2pr/agents/` has none), and the headle
 
 ---
 
+---
+
 # Compiler Layer
 
 The compiler lives under:
@@ -904,6 +906,7 @@ load state/<TICKET>.yaml (or create it at initial_state)
     ↓
 step():
     ├─ terminal state? → set status completed|escalated, stop
+    ├─ waiting for approval? → stop (status awaiting_approval; see "Plan approval")
     ├─ enforce max_total_iterations (else escalate)
     ├─ count the visit (total_iterations, attempt = visit number of the state)
     ├─ invoke worker through the backend (role → driver/model from execution.yaml)   [kind: worker]
@@ -1190,6 +1193,23 @@ include `workflow`, `work_item`, `status` (`active|completed|escalated|failed`),
 `pending_step` while a Steps-mode step is in progress). `jira2pr resume <TICKET>` simply reloads it and re-enters
 `run()`. Ticket keys are validated (`^[A-Z][A-Z0-9]*-[0-9]+$`) before being used in a path.
 
+## Plan approval
+
+A state with `approval: true` (`plan` in the `feature` workflow) pauses the run after it succeeds. The executor sets
+`status: awaiting_approval`, records the artifact's SHA-256 under `metadata.approval`, and stops; `run`/`resume` exit
+with code 3, and `next` returns `{"action": "await_approval", ...}`.
+
+Whether the pause applies comes from `requirements.md` (`Plan Approval Required: Yes|No|Unspecified` in Ticket Metadata,
+or the ticket's own "Plan approval required: ..." line), parsed deterministically in `runtime/workflow/approval.py`. It
+fails safe: approval is required unless the document says "No" and never "Yes". A missing field, a placeholder or
+`Unspecified` all require approval.
+
+- `jira2pr approve <TICKET>` records the approval; `jira2pr resume <TICKET>` (or `next`) continues.
+- `jira2pr approve <TICKET> --reject --feedback "..."` writes the feedback for the gated state and re-enters it. The
+  planner reads it like any retry feedback. Human rejections do not consume the retry budget.
+- A human approval covers that exact `plan.yaml`. If the file changes later, approval is requested again.
+- `--auto-approve` (on `run`, `resume`, `record`) skips the pause for unattended runs and records `mode: auto`.
+
 ---
 
 # Platform Support
@@ -1327,6 +1347,7 @@ states:
     worker: planner               # slug from workflows/shared/workers.yaml
     consumes: [requirements.md, decisions/*.md]   # inputs (globs allowed)
     produces: [plan.yaml]         # empty/absent → repository-editing worker
+    approval: true                # pause for human approval after success (see "Plan approval")
     updates: [workflow-state.md]
     validation:
       success_criteria: planning  # key in workflows/shared/success-criteria.yaml
@@ -1371,6 +1392,7 @@ states:
 ```
 
 Fields: `kind` is `worker` (default) or `verification`. A verification state declares no `worker`.
+`approval: true` is allowed only on a worker state that produces an artifact. A rejection re-enters that state.
 `validation.supervisor: false` skips the supervisor for a worker state. The `reviewer` state is always judged by its
 verdict block, not by the supervisor. `retry.max_attempts` and `retry.budget` determine whether a cross-state failure
 consumes a counter (see "Counting retry attempts"). `transitions.invalid_output` routes unusable worker output (any
@@ -1495,13 +1517,14 @@ jira2pr init   --platform runtime|copilot|claude --target-dir <project>   # gene
 jira2pr check  --platform runtime|copilot|claude --target-dir <project>   # CI: exit 1 if stale
 jira2pr run    feature PROJ-123 [--driver copilot-cli|claude-code|mock]
 jira2pr resume PROJ-123 [--driver copilot-cli|claude-code|mock]
+jira2pr approve PROJ-123 [--reject --feedback "..."]                # plan approval; then `resume`
 jira2pr status PROJ-123
 jira2pr list
 jira2pr clear-cache PROJ-123                                        # remove cached artifacts/state
 
 # step protocol (IDE orchestrators, Steps mode); JSON on stdout
 jira2pr next   PROJ-123 [--workflow feature]
-jira2pr record PROJ-123 [--supervisor external|driver] [--driver copilot-cli|claude-code|mock]
+jira2pr record PROJ-123 [--supervisor external|driver] [--driver copilot-cli|claude-code|mock] [--auto-approve]
 
 # deterministic checks (used by agents and orchestrators)
 jira2pr validate-artifact <path> [--fix] [--implemented] [--repo-root <dir>]

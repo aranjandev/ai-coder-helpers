@@ -71,6 +71,10 @@ pr_title: "Add example module"
 DEFAULT_REQUIREMENTS = """\
 # Requirements
 
+## Ticket Metadata
+
+- **Plan Approval Required:** No
+
 ## Requirements
 
 - Add an example module.

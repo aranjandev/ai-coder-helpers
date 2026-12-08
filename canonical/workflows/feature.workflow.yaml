@@ -40,6 +40,10 @@ states:
 
   plan:
     worker: planner
+    # Pause after a successful plan until a human runs `jira2pr approve`
+    # (or `approve --reject --feedback ...`, which re-enters this state).
+    # Skipped only when requirements.md says "Plan Approval Required: No".
+    approval: true
     produces:
       - plan.yaml
     consumes:

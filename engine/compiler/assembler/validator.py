@@ -153,6 +153,14 @@ def validate(
                     f"worker agent (known: {sorted(worker_slugs)})"
                 )
 
+            if state.approval and (
+                state.kind != "worker" or not state.produces
+            ):
+                errors.append(
+                    f"{key}.approval: only a worker state that produces an "
+                    "artifact can require approval"
+                )
+
             if (
                 state.success_criteria is not None
                 and state.success_criteria

@@ -22,6 +22,7 @@ Two ways to drive the same state machine:
 from __future__ import annotations
 
 import dataclasses
+import getpass
 from pathlib import Path
 
 import yaml
@@ -32,6 +33,19 @@ from runtime.backends.driver_backend import DriverBackend
 from runtime.drivers.base import AgentInvocation
 from runtime.logging_config import get_logger
 from runtime.workflow import transitions
+from runtime.workflow.approval import (
+    APPROVAL_APPROVED,
+    APPROVAL_KEY,
+    APPROVAL_PENDING,
+    AWAITING_APPROVAL,
+    MODE_AUTO,
+    MODE_HUMAN,
+    MODE_NOT_REQUIRED,
+    ApprovalError,
+    file_sha256,
+    now_iso,
+    plan_approval_required,
+)
 from runtime.workflow.branch import ensure_ticket_branch
 from runtime.workflow.action_executor import (
     ActionExecutionError,
@@ -153,9 +167,13 @@ class WorkflowExecutor:
         self,
         project: RuntimeProject,
         backend: AgentBackend,
+        *,
+        auto_approve: bool = False,
     ) -> None:
         self._project = project
         self._backend = backend
+        # Skips the human approval gate (non-interactive runs). Still recorded.
+        self._auto_approve = auto_approve
         self._state_manager = StateManager(
             project.core_dir
         )
@@ -472,6 +490,227 @@ class WorkflowExecutor:
             "violations": [],
         }
         return outcome, result, feedback, None
+
+    # ------------------------------------------------------------------
+    # Human approval gate
+    # ------------------------------------------------------------------
+
+    def _gate_for_approval(
+        self,
+        ticket_key: str,
+        state: WorkflowState,
+        current: StateSpec,
+        *,
+        reason: str = "",
+    ) -> None:
+        """Pause for approval of ``current``'s artifact, or record why not."""
+
+        artifact = current.produces[0]
+        artifacts_dir = self._project.artifacts_dir(ticket_key)
+        record = {
+            "state": current.name,
+            "artifact": artifact,
+            "artifact_hash": file_sha256(artifacts_dir / artifact),
+            "reason": reason,
+        }
+
+        if self._auto_approve:
+            mode = MODE_AUTO
+        elif not plan_approval_required(artifacts_dir / "requirements.md"):
+            mode = MODE_NOT_REQUIRED
+        else:
+            logger.info(
+                "State '%s' succeeded; waiting for approval of %s",
+                current.name,
+                artifact,
+            )
+            state.status = AWAITING_APPROVAL
+            state.metadata[APPROVAL_KEY] = {
+                **record,
+                "status": APPROVAL_PENDING,
+                "requested_at": now_iso(),
+            }
+            return
+
+        logger.info("Approval of %s recorded without a human (%s)", artifact, mode)
+        state.metadata[APPROVAL_KEY] = {
+            **record,
+            "status": APPROVAL_APPROVED,
+            "mode": mode,
+            "approved_at": now_iso(),
+        }
+
+    def _approval_pending(
+        self,
+        ticket_key: str,
+        state: WorkflowState,
+        workflow: WorkflowSpec,
+    ) -> bool:
+        """True when the run must stop for a human approval.
+
+        An approval covers one exact artifact. If the approved artifact changed
+        since (for example plan.yaml was edited by hand), approval is requested
+        again before the run goes on.
+        """
+
+        approval = state.metadata.get(APPROVAL_KEY)
+        if not isinstance(approval, dict):
+            return False
+
+        gated = workflow.states[approval["state"]]
+
+        if state.status == AWAITING_APPROVAL:
+            if not self._auto_approve:
+                return True
+            self._record_approval(ticket_key, state, approval, mode=MODE_AUTO)
+            self._state_manager.save(ticket_key, state)
+            return False
+
+        if (
+            approval.get("status") != APPROVAL_APPROVED
+            or approval.get("mode") != MODE_HUMAN
+            or state.current_state == gated.name
+        ):
+            return False
+
+        current_hash = file_sha256(
+            self._project.artifacts_dir(ticket_key) / approval["artifact"]
+        )
+        if current_hash == approval.get("artifact_hash"):
+            return False
+
+        logger.warning(
+            "%s changed after it was approved; approval is required again",
+            approval["artifact"],
+        )
+        self._gate_for_approval(
+            ticket_key,
+            state,
+            gated,
+            reason=f"{approval['artifact']} changed after it was approved.",
+        )
+        self._state_manager.save(ticket_key, state)
+        return state.status == AWAITING_APPROVAL
+
+    def _record_approval(
+        self,
+        ticket_key: str,
+        state: WorkflowState,
+        approval: dict,
+        *,
+        mode: str,
+        approver: str | None = None,
+    ) -> None:
+        artifact_path = self._project.artifacts_dir(ticket_key) / approval["artifact"]
+        approval.update(
+            status=APPROVAL_APPROVED,
+            mode=mode,
+            artifact_hash=file_sha256(artifact_path),
+            approved_by=approver or mode,
+            approved_at=now_iso(),
+        )
+        state.status = "active"
+        state.metadata.pop(PENDING_KEY, None)
+        state.record_history(
+            f"{approval['state']}-approval",
+            self._approval_attempt(state, approval["state"]),
+            "approved",
+            notes=f"{approval['artifact']} approved by {approval['approved_by']}",
+        )
+
+    @staticmethod
+    def _approval_attempt(state: WorkflowState, state_name: str) -> int:
+        return (
+            sum(
+                1
+                for entry in state.history
+                if entry.get("state") == f"{state_name}-approval"
+            )
+            + 1
+        )
+
+    def _awaiting_approval(self, ticket_key: str) -> tuple[WorkflowState, dict]:
+        state = self._state_manager.load(ticket_key)
+        approval = state.metadata.get(APPROVAL_KEY)
+
+        if state.status != AWAITING_APPROVAL or not isinstance(approval, dict):
+            raise ApprovalError(
+                f"{ticket_key} is not waiting for approval (status: {state.status})."
+            )
+
+        return state, approval
+
+    def approve(
+        self,
+        ticket_key: str,
+        *,
+        approver: str | None = None,
+    ) -> WorkflowState:
+        """Approve the artifact the run is waiting on. ``resume`` continues the run."""
+
+        state, approval = self._awaiting_approval(ticket_key)
+        artifact_path = self._project.artifacts_dir(ticket_key) / approval["artifact"]
+
+        if not artifact_path.is_file():
+            raise ApprovalError(f"Cannot approve: {artifact_path} does not exist.")
+
+        self._record_approval(
+            ticket_key,
+            state,
+            approval,
+            mode=MODE_HUMAN,
+            approver=approver or _current_user(),
+        )
+        self._state_manager.save(ticket_key, state)
+
+        logger.info("%s approved for %s", approval["artifact"], ticket_key)
+        return state
+
+    def reject(
+        self,
+        ticket_key: str,
+        feedback: str,
+        *,
+        approver: str | None = None,
+    ) -> WorkflowState:
+        """Send the artifact back to its worker with the human's feedback."""
+
+        feedback = feedback.strip()
+        if not feedback:
+            raise ApprovalError("A rejection needs feedback for the worker.")
+
+        state, approval = self._awaiting_approval(ticket_key)
+        gated_name = approval["state"]
+        artifact_path = self._project.artifacts_dir(ticket_key) / approval["artifact"]
+
+        write_feedback(
+            context_dir=self._project.context_dir(ticket_key),
+            state_name=gated_name,
+            attempt=sum(1 for entry in state.history if entry.get("state") == gated_name) + 1,
+            feedback=WorkerFeedback(
+                source="human-approval",
+                reason=(
+                    f"A human reviewer rejected {approval['artifact']}. "
+                    "Revise it to address this feedback."
+                ),
+                details=(feedback, f"Rejected artifact: {artifact_path}"),
+            ),
+        )
+
+        state.record_history(
+            f"{gated_name}-approval",
+            self._approval_attempt(state, gated_name),
+            "rejected",
+            notes=f"{approver or _current_user()}: {feedback}",
+        )
+        state.metadata.pop(APPROVAL_KEY, None)
+        state.metadata.pop(PENDING_KEY, None)
+        state.status = "active"
+        state.current_state = gated_name
+        self._state_manager.save(ticket_key, state)
+
+        logger.info("%s rejected for %s; returning to '%s'", approval["artifact"], ticket_key, gated_name)
+        return state
 
     # ------------------------------------------------------------------
     # Visit lifecycle
@@ -822,6 +1061,13 @@ class WorkflowExecutor:
             transition.next_state,
         )
 
+        if outcome == "success" and current.approval:
+            self._gate_for_approval(
+                ticket_key,
+                state,
+                current,
+            )
+
         self._state_manager.save(
             ticket_key,
             state,
@@ -862,6 +1108,9 @@ class WorkflowExecutor:
         state.metadata.pop(PENDING_KEY, None)
 
         if self._finish_if_terminal(ticket_key, state, current):
+            return state, True
+
+        if self._approval_pending(ticket_key, state, workflow):
             return state, True
 
         self._ensure_branch(ticket_key, workflow)
@@ -949,6 +1198,18 @@ class WorkflowExecutor:
 
         if self._finish_if_terminal(ticket_key, state, current):
             return {"action": "done", "ticket": ticket_key, "status": state.status, "state": current.name}
+
+        if self._approval_pending(ticket_key, state, workflow):
+            approval = state.metadata[APPROVAL_KEY]
+            return {
+                "action": "await_approval",
+                "ticket": ticket_key,
+                "state": approval["state"],
+                "artifact": str(self._project.artifacts_dir(ticket_key) / approval["artifact"]),
+                "reason": approval.get("reason", ""),
+                "approve": f"jira2pr approve {ticket_key}",
+                "reject": f'jira2pr approve {ticket_key} --reject --feedback "<what to change>"',
+            }
 
         self._ensure_branch(ticket_key, workflow)
 
@@ -1112,6 +1373,7 @@ class WorkflowExecutor:
             "reason": result.get("reason", ""),
             "feedback": result.get("feedback", ""),
             "next_state": state.current_state,
+            "status": state.status,
             "next": f"jira2pr next {ticket_key}",
         }
 
@@ -1215,6 +1477,13 @@ class WorkflowExecutor:
         except _Captured as captured:
             return captured.invocation
         raise RuntimeError("The step did not request an agent invocation")
+
+
+def _current_user() -> str:
+    try:
+        return getpass.getuser()
+    except (KeyError, OSError):
+        return "unknown"
 
 
 def _invocation_fields(invocation: AgentInvocation) -> dict:

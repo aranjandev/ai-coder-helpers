@@ -9,6 +9,7 @@ Subcommands:
     record                 Step protocol: validate and record the step's result.
     validate-artifact      Normalize and validate one workflow artifact.
     verify-implementation  Check scope, plan coverage, tests and lint.
+    approve                Approve (or reject) a plan the workflow is waiting on.
     status                 Show the status of a workflow.
     list                   List all known workflow states in a target repository.
     clear-cache            Remove cached artifacts and state for a ticket.
@@ -37,6 +38,22 @@ logger = get_logger("cli")
 
 DEFAULT_PLATFORM = "runtime"
 DRIVER_CHOICES = ["copilot-cli", "claude-code", "mock"]
+
+# Exit code when a run stops to wait for a human approval (not a failure).
+EXIT_AWAITING_APPROVAL = 3
+
+AUTO_APPROVE_HELP = (
+    "Do not stop for human plan approval (for unattended runs). "
+    "The bypass is recorded in the workflow state."
+)
+
+
+def _exit_code(state) -> int:
+    if state.status == "completed":
+        return 0
+    if state.status == "awaiting_approval":
+        return EXIT_AWAITING_APPROVAL
+    return 1
 
 
 def _default_canonical_dir() -> Path:
@@ -272,6 +289,7 @@ def cmd_run(
         executor = WorkflowExecutor(
             project,
             backend,
+            auto_approve=args.auto_approve,
         )
 
         logger.info(
@@ -293,11 +311,7 @@ def cmd_run(
             state
         )
 
-        return (
-            0
-            if state.status == "completed"
-            else 1
-        )
+        return _exit_code(state)
 
     except Exception:
         logger.exception(
@@ -367,6 +381,7 @@ def cmd_resume(
         executor = WorkflowExecutor(
             project,
             backend,
+            auto_approve=args.auto_approve,
         )
 
         logger.info(
@@ -387,11 +402,7 @@ def cmd_resume(
             state
         )
 
-        return (
-            0
-            if state.status == "completed"
-            else 1
-        )
+        return _exit_code(state)
 
     except Exception:
         logger.exception(
@@ -463,6 +474,7 @@ def cmd_record(
         executor = WorkflowExecutor(
             project,
             _make_backend(project, args.driver, target_dir),
+            auto_approve=args.auto_approve,
         )
         _print_json(
             executor.record(
@@ -574,6 +586,52 @@ def _state_keys(state_dir: Path) -> list[str]:
         for path in state_dir.glob("*.yaml")
         if not path.name.endswith(".template.yaml")
     )
+
+
+def cmd_approve(
+    args: argparse.Namespace,
+) -> int:
+    """Approve or reject the plan a workflow is waiting on."""
+
+    from runtime.workflow.approval import ApprovalError
+    from runtime.workflow.executor import WorkflowExecutor
+    from runtime.workflow.loader import RuntimeProject
+
+    target_dir = Path(args.target_dir).resolve()
+
+    setup_logging(
+        log_dir=target_dir / ".jira2pr" / "logs",
+        log_level="DEBUG" if args.debug else "INFO",
+    )
+
+    try:
+        project = RuntimeProject.load(target_dir)
+        executor = WorkflowExecutor(project, _make_backend(project, "mock", target_dir))
+
+        if args.reject:
+            executor.reject(args.ticket, args.feedback or "")
+            print(
+                f"Rejected. {args.ticket} returns to the planner with your feedback.\n"
+                f"Continue with: jira2pr resume {args.ticket}"
+            )
+        else:
+            if args.feedback:
+                print("--feedback is only used with --reject.", file=sys.stderr)
+                return 1
+            executor.approve(args.ticket)
+            print(
+                f"Approved. Continue with: jira2pr resume {args.ticket}"
+            )
+
+        return 0
+
+    except (ApprovalError, FileNotFoundError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+    except Exception:
+        logger.exception("approve failed")
+        return 1
 
 
 def cmd_status(
@@ -933,6 +991,20 @@ def _print_state(
         f"retry_counts:   {state.retry_counts}"
     )
 
+    if state.status == "awaiting_approval":
+        approval = state.metadata.get("approval") or {}
+        print(
+            f"awaiting:       approval of {approval.get('artifact', 'the plan')}"
+        )
+        if approval.get("reason"):
+            print(f"reason:         {approval['reason']}")
+        print(
+            f"  approve:      jira2pr approve {state.work_item}\n"
+            f"  reject:       jira2pr approve {state.work_item} --reject "
+            '--feedback "<what to change>"\n'
+            f"  then:         jira2pr resume {state.work_item}"
+        )
+
     print(
         "history:"
     )
@@ -1061,6 +1133,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     p_run.add_argument(
+        "--auto-approve",
+        action="store_true",
+        help=AUTO_APPROVE_HELP,
+    )
+
+    p_run.add_argument(
         "--target-dir",
         default=".",
     )
@@ -1090,6 +1168,12 @@ def build_parser() -> argparse.ArgumentParser:
             "Run every role on this driver instead of the roles configured "
             "in .jira2pr/config/execution.yaml. 'mock' runs offline."
         ),
+    )
+
+    p_resume.add_argument(
+        "--auto-approve",
+        action="store_true",
+        help=AUTO_APPROVE_HELP,
     )
 
     p_resume.add_argument(
@@ -1133,6 +1217,7 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     p_record.add_argument("--driver", default=None, choices=DRIVER_CHOICES)
+    p_record.add_argument("--auto-approve", action="store_true", help=AUTO_APPROVE_HELP)
     p_record.add_argument("--target-dir", default=".")
     p_record.set_defaults(func=cmd_record)
 
@@ -1179,6 +1264,28 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_verify.add_argument("--target-dir", default=".")
     p_verify.set_defaults(func=cmd_verify_implementation)
+
+    # --------------------------------------------------------------
+    # approve
+    # --------------------------------------------------------------
+
+    p_approve = sub.add_parser(
+        "approve",
+        help="Approve (or --reject) the plan a workflow is waiting on.",
+    )
+    p_approve.add_argument("ticket")
+    p_approve.add_argument(
+        "--reject",
+        action="store_true",
+        help="Send the plan back to the planner. Requires --feedback.",
+    )
+    p_approve.add_argument(
+        "--feedback",
+        default=None,
+        help="What the planner must change (with --reject).",
+    )
+    p_approve.add_argument("--target-dir", default=".")
+    p_approve.set_defaults(func=cmd_approve)
 
     # --------------------------------------------------------------
     # status
