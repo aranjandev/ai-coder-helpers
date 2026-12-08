@@ -1,0 +1,36 @@
+# Jira2PR execution configuration: which agent CLI (driver) and model
+# run each workflow role, plus the deterministic verification commands.
+# See canonical/execution.yaml in the jira2pr package for every option,
+# including local-model endpoints and per-role overrides.
+# Re-running `jira2pr init` regenerates this file.
+
+default_driver: copilot-cli
+implement_strategy: plan
+timeout_seconds: 1800
+drivers:
+  copilot-cli:
+    models:
+      jira-reader: gpt-6-luna
+      researcher: gpt-6-luna
+      planner: claude-sonnet-5.5
+      coder: claude-haiku-5.5
+      reviewer: gpt-6.1-sol
+      pr-author: gpt-6-luna
+      supervisor: claude-haiku-5.5
+    extra_args: []
+  claude-code:
+    models:
+      jira-reader: haiku
+      researcher: sonnet
+      planner: opus
+      coder: sonnet
+      reviewer: opus
+      pr-author: haiku
+      supervisor: haiku
+    extra_args: []
+endpoints: {}
+roles: {}
+verification:
+  test_command: make test
+  lint_command: make lint
+  lint_fix_command: uv run ruff check --fix

@@ -6,4 +6,4 @@ argument-hint: "JIRA ticket key (e.g., PROJ-123)"
 
 # /resume
 
-Load `.jira2pr/state/<TICKET-KEY>.yaml`, determine `workflow` and `current_state`, and continue executing from there. Supported workflows: `feature`.
+Resume the ticket's workflow. In Delegate mode run `jira2pr resume <TICKET-KEY>`. If the user asked for Steps mode, continue the `jira2pr next` / `jira2pr record` loop. Supported workflows: `feature`.

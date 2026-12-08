@@ -95,6 +95,7 @@ def parse_workflow_file(path: Path, root: Path) -> WorkflowSpec | None:
             max_attempts=(state_raw.get("retry") or {}).get("max_attempts"),
             budget=(state_raw.get("retry") or {}).get("budget"),
             kind=kind,
+            approval=bool(state_raw.get("approval", False)),
             supervised=bool((state_raw.get("validation") or {}).get("supervisor", True)),
             transitions=TransitionSpec(
                 success=transitions_raw.get("success"),

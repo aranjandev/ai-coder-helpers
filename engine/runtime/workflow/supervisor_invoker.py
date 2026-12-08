@@ -14,11 +14,13 @@ materializes them into a small JSON context file. The full
 which prevents criteria belonging to other workflow states from influencing
 the evaluation.
 
-Supervisor output is materialized as JSON under::
+The supervisor replies with one JSON object matching
+``artifacts/supervisor.schema.json``. The backend materializes it as::
 
-    .jira2pr/context/<TICKET-KEY>/
+    .jira2pr/context/<TICKET-KEY>/supervisor-<state>-decision.json
 
-Backend stdout is diagnostic only.
+Structure is validated deterministically before the supervisor runs, so the
+supervisor judges meaning only.
 
 The supervisor determines only the outcome:
 
@@ -30,15 +32,17 @@ The workflow definition determines how that outcome maps to the next state.
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass
 from pathlib import Path
 
 from compiler.assembler.model import StateSpec, WorkflowSpec
-
-from runtime.backends.base import LLMBackend
+from runtime.backends.base import AgentBackend
 from runtime.logging_config import get_logger
 from runtime.workflow.loader import RuntimeProject
 
 logger = get_logger("workflow.supervisor_invoker")
+
+SUPERVISOR_SCHEMA = "supervisor.schema.json"
 
 VALID_OUTCOMES = {
     "success",
@@ -51,28 +55,26 @@ class SupervisorOutputError(Exception):
     """Raised when supervisor output violates the expected contract."""
 
 
+@dataclass(frozen=True)
+class SupervisorRequest:
+    """Everything a supervisor evaluation needs, independent of who runs it."""
+
+    read_files: list[Path]
+    decision_path: Path
+    required_labels: tuple[str, ...]
+    json_schema: dict
+
+
 def invoke_supervisor(
     project: RuntimeProject,
     workflow: WorkflowSpec,
     state: StateSpec,
     ticket_key: str,
     produced: dict[str, str],
-    backend: LLMBackend,
+    backend: AgentBackend,
     evidence_files: list[Path] | None = None,
 ) -> dict:
-    """Evaluate a completed workflow state.
-
-    Supervisor context consists of:
-
-    - supervisor agent instructions
-    - supervisor output contract
-    - current workflow/state/worker information
-    - success criteria for this state only
-    - artifacts consumed by this state
-    - artifacts produced by this state
-
-    The backend writes the decision to a JSON file. The filesystem result is
-    authoritative; backend stdout is never parsed as supervisor output.
+    """Evaluate a completed workflow state through the configured backend.
 
     Returns:
         {
@@ -86,8 +88,55 @@ def invoke_supervisor(
     evaluator output can never advance the workflow.
     """
 
+    request = prepare_supervisor(
+        project,
+        workflow,
+        state,
+        ticket_key,
+        produced,
+        evidence_files=evidence_files,
+    )
+
+    request.decision_path.unlink(missing_ok=True)
+
+    # A failed supervisor run is not the worker's fault, so it stops the run
+    # (resumable) instead of consuming the worker's retries.
+    backend.produce_structured(
+        role="supervisor",
+        instructions=project.agent_path("supervisor"),
+        read_files=request.read_files,
+        output_file=request.decision_path,
+        repo_root=project.core_dir.parent,
+        json_schema=request.json_schema,
+    )
+
+    return read_decision(request)
+
+
+def prepare_supervisor(
+    project: RuntimeProject,
+    workflow: WorkflowSpec,
+    state: StateSpec,
+    ticket_key: str,
+    produced: dict[str, str],
+    evidence_files: list[Path] | None = None,
+) -> SupervisorRequest:
+    """Materialize the supervisor's context for one state evaluation.
+
+    Supervisor context consists of:
+
+    - supervisor agent instructions
+    - supervisor output contract
+    - current workflow/state/worker information
+    - success criteria for this state only
+    - artifacts consumed by this state
+    - artifacts produced by this state
+
+    The decision is read back from ``decision_path`` by ``read_decision``.
+    """
+
     logger.info(
-        "Invoking supervisor for state: %s, workflow: %s",
+        "Preparing supervisor evaluation for state: %s, workflow: %s",
         state.name,
         workflow.name,
     )
@@ -107,13 +156,6 @@ def invoke_supervisor(
         raise ValueError(
             "Supervisor agent is not defined in runtime project"
         )
-
-    model = project.model_for_agent("supervisor")
-
-    logger.debug(
-        "Supervisor model: %s",
-        model,
-    )
 
     # ------------------------------------------------------------------
     # Resolve success criteria for this state only
@@ -304,36 +346,30 @@ def invoke_supervisor(
         decision_path,
     )
 
-    # ------------------------------------------------------------------
-    # Invoke supervisor
-    # ------------------------------------------------------------------
-    map_tokens = project.map_tokens_for("structured")
-    logger.debug(
-        "Supervisor map_tokens for structured output: %s",
-        map_tokens,
+    json_schema = json.loads(
+        project.artifact_schema_path(SUPERVISOR_SCHEMA).read_text(encoding="utf-8")
     )
 
-    try:
-        backend.produce_structured(
-            model=model,
-            read_files=read_files,
-            output_file=decision_path,
-            repo_root=project.core_dir.parent,
-            map_tokens=map_tokens,
-        )
+    return SupervisorRequest(
+        read_files=read_files,
+        decision_path=decision_path,
+        required_labels=tuple(required_labels),
+        json_schema=json_schema,
+    )
 
-    except Exception:
-        logger.exception(
-            "Supervisor backend call failed"
-        )
-        raise
+
+def read_decision(request: SupervisorRequest) -> dict:
+    """Parse a supervisor decision file; invalid output becomes ``failure``."""
+
+    decision_path = request.decision_path
+    required_labels = request.required_labels
 
     # ------------------------------------------------------------------
     # Parse and validate decision
     # ------------------------------------------------------------------
 
     try:
-        result = _parse_outcome_file(
+        result = parse_outcome_file(
             decision_path,
         )
 
@@ -419,7 +455,7 @@ def _deduplicate_paths(
     return result
 
 
-def _parse_outcome_file(
+def parse_outcome_file(
     path: Path,
 ) -> dict:
     """Parse and validate a supervisor decision file."""

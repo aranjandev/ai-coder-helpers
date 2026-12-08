@@ -31,16 +31,14 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from compiler.assembler.model import AgentSpec, StateSpec
-
     from runtime.workflow.loader import RuntimeProject
 
+from runtime.workflow.deviations import REPORT_FILENAME as UNPLANNED_REPORT_FILENAME
 from runtime.workflow.evidence import (
     load_implementation_evidence,
 )
 from runtime.workflow.feedback import feedback_path
 from runtime.workflow.repository_context import (
-    RepositoryContextRequest,
-    TreeSitterRepositoryContextProvider,
     materialize_repository_context,
     repository_context_path,
 )
@@ -215,18 +213,24 @@ def _runtime_evidence_files(
     """Return runtime evidence required by the current worker.
 
     Implementation evidence is produced during the implement state and reused
-    by downstream review workers. It is not regenerated during review.
+    by downstream review workers. It is not regenerated during review. The
+    unplanned-changes report also goes to the PR author.
     """
 
-    if state.worker != "reviewer":
+    if state.worker not in ("reviewer", "pr-author"):
         return []
+
+    report = project.context_dir(ticket_key) / UNPLANNED_REPORT_FILENAME
+
+    if state.worker == "pr-author":
+        return [report] if report.is_file() else []
 
     evidence = load_implementation_evidence(
         project=project,
         ticket_key=ticket_key,
     )
 
-    return evidence.files()
+    return [*evidence.files(), *([report] if report.is_file() else [])]
 
 def _repository_context_files(
     *,
@@ -234,7 +238,7 @@ def _repository_context_files(
     state: StateSpec,
     ticket_key: str,
 ) -> list[Path]:
-    """Generate repository context for workers that need repository awareness."""
+    """Generate the repository file inventory for the planner."""
 
     if state.worker != "planner":
         return []
@@ -246,20 +250,13 @@ def _repository_context_files(
         context_dir=context_dir,
     )
 
-    provider = TreeSitterRepositoryContextProvider()
-
-    request = RepositoryContextRequest(
-        repo_root=repo_root,
-    )
-
     logger.info(
         "Generating repository context for worker '%s'",
         state.worker,
     )
 
     map_path = materialize_repository_context(
-        provider=provider,
-        request=request,
+        repo_root=repo_root,
         output_path=output_path,
     )
 

@@ -1,8 +1,8 @@
 """MockBackend — deterministic, offline stand-in for tests and dry-runs.
 
-Used by the workflow executor test suite to run a full workflow
-(feature: jira-ingest -> ... -> done/human-review) without any real LLM,
-Aider, or network calls.
+Used by the workflow executor test suite (and ``jira2pr run --driver mock``)
+to run a full workflow (feature: jira-ingest -> ... -> done/human-review)
+without any agent CLI or network calls.
 
 The mock is file-oriented like the real backends: it identifies what to
 produce from the output file name (``requirements.md``, ``plan.yaml``,
@@ -15,7 +15,7 @@ import json
 from collections.abc import Callable
 from pathlib import Path
 
-from runtime.backends.base import LLMBackend
+from runtime.backends.base import AgentBackend
 
 # output file name -> content (or None to use the default)
 ArtifactResponder = Callable[[str], str | None]
@@ -58,6 +58,8 @@ reason: Implementation satisfies the requirements.
 DEFAULT_PR_DESCRIPTION = """\
 # Pull Request Description
 
+## Summary
+
 Adds the example module.
 
 ```pr-actions
@@ -66,7 +68,24 @@ pr_title: "Add example module"
 ```
 """
 
+DEFAULT_REQUIREMENTS = """\
+# Requirements
+
+## Ticket Metadata
+
+- **Plan Approval Required:** No
+
+## Requirements
+
+- Add an example module.
+
+## Acceptance Criteria
+
+- The example module exists and is tested.
+"""
+
 DEFAULT_ARTIFACTS: dict[str, str] = {
+    "requirements.md": DEFAULT_REQUIREMENTS,
     "plan.yaml": DEFAULT_PLAN,
     "review.md": DEFAULT_REVIEW,
     "pr-description.md": DEFAULT_PR_DESCRIPTION,
@@ -80,7 +99,7 @@ DEFAULT_DECISION = {
 }
 
 
-class MockBackend(LLMBackend):
+class MockBackend(AgentBackend):
     """Writes scripted or generic canned output and records every call made.
 
     *artifact_responder* receives the output file name and may return custom
@@ -105,16 +124,17 @@ class MockBackend(LLMBackend):
     def produce_artifact(
         self,
         *,
-        model: str,
+        role: str,
+        instructions: Path,
         read_files: list[Path],
         output_file: Path,
         repo_root: Path,
-        map_tokens: int | None = None,
+        extra_tools: frozenset[str] = frozenset(),
     ) -> None:
         self.calls.append(
             {
                 "op": "produce_artifact",
-                "model": model,
+                "role": role,
                 "output": output_file.name,
             }
         )
@@ -136,11 +156,12 @@ class MockBackend(LLMBackend):
     def produce_structured(
         self,
         *,
-        model: str,
+        role: str,
+        instructions: Path,
         read_files: list[Path],
         output_file: Path,
         repo_root: Path,
-        map_tokens: int | None = None,
+        json_schema: dict,
     ) -> None:
         # supervisor-<state>-decision.json
         state_name = output_file.name.removeprefix(
@@ -150,7 +171,7 @@ class MockBackend(LLMBackend):
         self.calls.append(
             {
                 "op": "produce_structured",
-                "model": model,
+                "role": role,
                 "state": state_name,
             }
         )
@@ -169,16 +190,17 @@ class MockBackend(LLMBackend):
     def edit_repository(
         self,
         *,
-        model: str,
+        role: str,
+        instructions: Path,
         read_files: list[Path],
         edit_files: list[Path],
         repo_root: Path,
-        map_tokens: int | None = None,
+        brief: str = "",
     ) -> None:
         self.calls.append(
             {
                 "op": "edit_repository",
-                "model": model,
+                "role": role,
                 "files": [str(path) for path in edit_files],
             }
         )
@@ -188,40 +210,22 @@ class MockBackend(LLMBackend):
             self.edit_count += 1
             path.write_text(f"# edited by MockBackend (edit {self.edit_count})\n", encoding="utf-8")
 
-    def repair_repository(
-        self,
-        *,
-        model: str,
-        read_files: list[Path],
-        edit_files: list[Path],
-        repo_root: Path,
-        test_command: str,
-        lint_command: str,
-        map_tokens: int | None = None,
-    ) -> None:
-        self.calls.append(
-            {
-                "op": "repair_repository",
-                "model": model,
-                "files": [str(path) for path in edit_files],
-            }
-        )
-
     def fix_repository(
         self,
         *,
-        model: str,
+        role: str,
+        instructions: Path,
         read_files: list[Path],
         edit_files: list[Path],
         repo_root: Path,
         test_command: str,
         lint_command: str,
-        map_tokens: int | None = None,
+        brief: str = "",
     ) -> None:
         self.calls.append(
             {
                 "op": "fix_repository",
-                "model": model,
+                "role": role,
                 "files": [str(path) for path in edit_files],
             }
         )

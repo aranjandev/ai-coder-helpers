@@ -1,6 +1,7 @@
 """Invoke worker agents for individual workflow states.
 
-Worker execution is file-oriented.
+Worker execution is file-oriented, and every worker runs through an
+``AgentBackend`` (agent-CLI drivers in production, ``MockBackend`` in tests).
 
 Required context is assembled from:
 - the worker's agent definition
@@ -21,33 +22,40 @@ resolved deterministically before worker invocation and materialized under
 from __future__ import annotations
 
 import json
-import re
 import subprocess
 from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
 
 import yaml
+
 from compiler.assembler.model import (
     AgentSpec,
     StateSpec,
     WorkflowSpec,
 )
-
 from runtime.artifacts.normalizer import (
     normalize_artifact,
 )
 from runtime.artifacts.validator import (
     ArtifactValidationError,
+    parse_pr_actions,
     validate_artifact,
 )
-from runtime.backends.base import BackendInvocationError, LLMBackend
+from runtime.backends.base import AgentBackend
 from runtime.capabilities import (
     CapabilityError,
     resolve,
 )
+from runtime.drivers.base import SHELL_GIT_READ, WEB_FETCH, AgentInvocationError
 from runtime.logging_config import get_logger
 from runtime.workflow.context_strategy import (
     ContextStrategy,
+)
+from runtime.workflow.deviations import (
+    ScopeDecision,
+    active_deviations,
+    settle_scope,
 )
 from runtime.workflow.feedback import (
     FINDING_ADDRESSED,
@@ -62,17 +70,16 @@ from runtime.workflow.loader import (
     RuntimeProject,
 )
 from runtime.workflow.task_scope import capture_scope, revert_out_of_scope
-
-_PR_ACTIONS_BLOCK_RE = re.compile(
-    r"```pr-actions\s*\n"
-    r"(?P<content>.*?)"
-    r"\n```\s*$",
-    re.DOTALL,
-)
+from runtime.workflow.verification import check_scope, ensure_baseline
 
 logger = get_logger("workflow.worker_invoker")
 
-from dataclasses import dataclass
+# Runtime-context capabilities that agent-CLI roles fulfil with their own tools.
+CAPABILITY_TOOLS: dict[str, str] = {
+    "web.search": WEB_FETCH,
+    "diff.read": SHELL_GIT_READ,
+    "git.status": SHELL_GIT_READ,
+}
 
 
 @dataclass(frozen=True)
@@ -99,8 +106,7 @@ def _fetch_runtime_context(
 
         .jira2pr/context/<TICKET-KEY>/
 
-    The returned paths can then be supplied to a backend as read-only context,
-    for example via Aider's ``--read`` option.
+    The returned paths are then supplied to the worker as read-only context.
 
     Native capabilities are skipped here because they are fulfilled directly
     by the execution platform.
@@ -329,28 +335,34 @@ def _require_single_output(
 
     return state.produces[0]
 
+def _extra_tools(worker) -> frozenset[str]:
+    """Return the agent-CLI tools a worker's capabilities need."""
+
+    if worker is None:
+        return frozenset()
+    return frozenset(
+        CAPABILITY_TOOLS[cap_id]
+        for cap_id in worker.runtime_context
+        if cap_id in CAPABILITY_TOOLS
+    )
+
+
 def _invoke_artifact_worker(
     project: RuntimeProject,
     workflow: WorkflowSpec,
     state: StateSpec,
     worker_slug: str,
     worker,
-    model: str,
     read_files: list[Path],
     artifacts_dir: Path,
     repo_root: Path,
-    backend: LLMBackend,
+    backend: AgentBackend,
 ) -> tuple[dict[str, str], dict[str, str]]:
     """Execute an artifact-producing worker."""
 
     output_name = _require_single_output(state)
-
     output_path = artifacts_dir / output_name
-
-    output_path.parent.mkdir(
-        parents=True,
-        exist_ok=True,
-    )
+    output_path.parent.mkdir(parents=True, exist_ok=True)
 
     logger.info(
         "Worker '%s' will produce artifact: %s",
@@ -358,50 +370,72 @@ def _invoke_artifact_worker(
         output_path,
     )
 
-    execution_mode = (
-        "planning"
-        if worker_slug == "planner"
-        else "artifact"
-    )
-
-    map_tokens = project.map_tokens_for(
-        execution_mode
-    )
-
-    logger.debug(
-        "Worker '%s' execution mode: %s, map_tokens: %s",
-        worker_slug,
-        execution_mode,
-        map_tokens,
-    )
-
+    scope = capture_scope(repo_root)
     try:
         backend.produce_artifact(
-            model=model,
+            role=worker_slug,
+            instructions=project.agent_path(worker_slug),
             read_files=read_files,
             output_file=output_path,
             repo_root=repo_root,
-            map_tokens=map_tokens,
+            extra_tools=_extra_tools(worker),
+        )
+    except AgentInvocationError as exc:
+        revert_out_of_scope(scope, allowed={output_path})
+        raise WorkerOutputError(
+            source="llm-error",
+            reason=f"Worker '{worker_slug}' run failed: {exc}",
+        ) from exc
+    except Exception:
+        revert_out_of_scope(scope, allowed={output_path})
+        logger.exception("Artifact worker '%s' failed", worker_slug)
+        raise
+
+    reverted = revert_out_of_scope(scope, allowed={output_path})
+    if reverted:
+        logger.warning(
+            "Worker '%s' changed files besides its artifact; reverted: %s",
+            worker_slug,
+            ", ".join(reverted),
         )
 
-        logger.info(
-            "Normalizing artifact at: %s",
-            output_path,
+    return finalize_artifact(
+        worker_slug=worker_slug,
+        output_path=output_path,
+        repo_root=repo_root,
+    )
+
+
+def finalize_artifact(
+    *,
+    worker_slug: str,
+    output_path: Path,
+    repo_root: Path,
+) -> tuple[dict[str, str], dict[str, str]]:
+    """Normalize and validate a produced artifact.
+
+    Shared by the Python executor and ``jira2pr record``. Returns the
+    produced-artifact mapping and any action metadata (pr-author only).
+    Raises WorkerOutputError with actionable feedback when invalid.
+    """
+
+    output_name = output_path.name
+
+    if not output_path.is_file():
+        raise WorkerOutputError(
+            source="artifact-validation",
+            reason=f"Worker '{worker_slug}' did not write {output_path}",
         )
 
-        normalize_artifact(
-            output_path
-        )
+    try:
+        if normalize_artifact(output_path):
+            logger.info("Normalized artifact wrapping in %s", output_path)
 
-        logger.info(
-            "Validating artifact at: %s",
-            output_path,
-        )
+        validate_artifact(output_path, repo_root=repo_root)
 
-        validate_artifact(
-            output_path,
-            repo_root=repo_root,
-        )
+        action_metadata: dict[str, str] = {}
+        if worker_slug == "pr-author":
+            action_metadata = parse_pr_actions(output_path)
 
     except ArtifactValidationError as exc:
         logger.warning(
@@ -409,22 +443,18 @@ def _invoke_artifact_worker(
             worker_slug,
             exc,
         )
-
         raise WorkerOutputError(
             source="artifact-validation",
             reason=str(exc),
+            details=[
+                (
+                    f"Fix {output_name} and check it with "
+                    f"`jira2pr validate-artifact {output_path}`."
+                )
+            ],
         ) from exc
 
-    except Exception:
-        logger.exception(
-            "Artifact worker '%s' failed",
-            worker_slug,
-        )
-        raise
-
-    artifact_content = output_path.read_text(
-        encoding="utf-8"
-    )
+    artifact_content = output_path.read_text(encoding="utf-8")
 
     logger.info(
         "Produced artifact '%s' (%d characters)",
@@ -432,22 +462,7 @@ def _invoke_artifact_worker(
         len(artifact_content),
     )
 
-    action_metadata: dict[str, str] = {}
-
-    if worker_slug == "pr-author":
-        action_metadata = _extract_pr_action_metadata(
-            output_path
-        )
-
-        logger.debug(
-            "Worker '%s' action metadata: %s",
-            worker_slug,
-            action_metadata,
-        )
-
-    return {
-        output_name: artifact_content,
-    }, action_metadata
+    return {output_name: artifact_content}, action_metadata
 
 
 def _parse_tasks(
@@ -627,9 +642,7 @@ def _invoke_fix_pass(
     tasks: list[RepositoryTask],
     read_files: list[Path],
     repo_root: Path,
-    model: str,
-    map_tokens: int | None,
-    backend: LLMBackend,
+    backend: AgentBackend,
 ) -> None:
     """Run one feedback-driven fix over every plan-authorized file.
 
@@ -638,14 +651,10 @@ def _invoke_fix_pass(
     The backend decides how to make the attempt. The runtime re-verifies
     afterwards and owns the attempt budget.
     """
-    verification = project.backend_config.get("verification", {})
+    verification = project.verification_config()
+    context_dir = project.context_dir(ticket_key=ticket_key)
 
-    edit_files = list(
-        dict.fromkeys(
-            _resolve_task_target(task=task, repo_root=repo_root)
-            for task in tasks
-        )
-    )
+    edit_files = _edit_scope(tasks, repo_root, context_dir)
 
     logger.info(
         "Worker '%s' running feedback fix over %d file(s)",
@@ -653,7 +662,6 @@ def _invoke_fix_pass(
         len(edit_files),
     )
 
-    context_dir = project.context_dir(ticket_key=ticket_key)
     evidence_files = [
         context_dir / name
         for name in ("test-results.txt", "lint-results.txt")
@@ -665,25 +673,32 @@ def _invoke_fix_pass(
 
     try:
         backend.fix_repository(
-            model=model,
+            role=worker_slug,
+            instructions=project.agent_path(worker_slug),
             read_files=read_files,
             edit_files=edit_files,
             repo_root=repo_root,
             test_command=verification.get("test_command", ""),
             lint_command=verification.get("lint_command", ""),
-            map_tokens=map_tokens,
         )
     except Exception:
         revert_out_of_scope(scope, allowed=set(edit_files))
         raise
 
-    out_of_scope = revert_out_of_scope(scope, allowed=set(edit_files))
-    if out_of_scope:
+    decision = _settle(
+        project=project,
+        scope=scope,
+        allowed=set(edit_files),
+        tasks=tasks,
+        context_dir=context_dir,
+        state_name=state_name,
+    )
+    if decision.rejected:
         raise WorkerOutputError(
             source="out-of-scope-edit",
             reason=(
                 "The fix may edit only plan-authorized files. "
-                f"It also changed {', '.join(out_of_scope)}; those changes were reverted."
+                f"These changes were reverted: {decision.rejection_summary()}."
             ),
         )
 
@@ -827,12 +842,14 @@ def _invoke_repository_worker(
     ticket_key: str,
     worker_slug: str,
     worker,
-    model: str,
     read_files: list[Path],
     repo_root: Path,
-    backend: LLMBackend,
+    backend: AgentBackend,
 ) -> tuple[dict[str, str], dict[str, str]]:
     """Execute a repository-editing worker one plan task at a time.
+
+    Used by ``implement_strategy: task``, for models that edit reliably
+    only one file at a time.
 
     Repository workers do not produce workflow artifacts. Instead, the
     validated ``plan.yaml`` is loaded and each implementation task is executed
@@ -866,13 +883,6 @@ def _invoke_repository_worker(
         len(tasks),
     )
 
-    map_tokens = project.map_tokens_for("repository")
-    logger.debug(
-        "Worker '%s' map_tokens for repository editing: %s",
-        worker_slug,
-        map_tokens,
-    )
-
     completed_tasks: set[str] = set()
 
     if _has_verification_feedback(
@@ -887,8 +897,6 @@ def _invoke_repository_worker(
             tasks=tasks,
             read_files=read_files,
             repo_root=repo_root,
-            model=model,
-            map_tokens=map_tokens,
             backend=backend,
         )
 
@@ -999,14 +1007,18 @@ def _invoke_repository_worker(
 
         try:
             backend.edit_repository(
-                model=model,
+                role=worker_slug,
+                instructions=project.agent_path(worker_slug),
                 read_files=task_read_files,
                 edit_files=[target_path],
                 repo_root=repo_root,
-                map_tokens=map_tokens,
+                brief=(
+                    f"Implement only task {task.id}, described in {task_context_path}. "
+                    "Do not implement other plan tasks."
+                ),
             )
 
-        except BackendInvocationError as exc:
+        except AgentInvocationError as exc:
             revert_out_of_scope(scope, allowed={target_path})
             raise WorkerOutputError(
                 source="llm-error",
@@ -1023,20 +1035,36 @@ def _invoke_repository_worker(
             )
             raise
 
-        out_of_scope = revert_out_of_scope(scope, allowed={target_path})
-        if out_of_scope:
+        decision = _settle(
+            project=project,
+            scope=scope,
+            allowed={target_path},
+            tasks=tasks,
+            context_dir=context_dir,
+            state_name=state.name,
+            protected=frozenset(
+                other.file_path for other in tasks if other.file_path != task.file_path
+            ),
+        )
+        if decision.rejected:
             raise WorkerOutputError(
                 source="out-of-scope-edit",
                 reason=(
                     f"Task {task.id} may edit only {task.file_path}. "
-                    f"It also changed {', '.join(out_of_scope)}; those changes were reverted."
+                    f"These changes were reverted: {decision.rejection_summary()}."
                 ),
                 resume_from=task.id,
             )
 
         # A task that names a file must change that file. Checking here stops
         # the attempt at the first no-op task instead of after the whole plan.
-        if _snapshot_files([target_path]) == before_task:
+        if _snapshot_files([target_path]) == before_task and not previous_work_is_complete(
+            context_dir=context_dir,
+            state_name=state.name,
+            repo_root=repo_root,
+            plan_path=project.artifacts_dir(ticket_key) / "plan.yaml",
+            task_id=task.id,
+        ):
             raise WorkerOutputError(
                 source="empty-diff",
                 reason=(
@@ -1060,6 +1088,17 @@ def _invoke_repository_worker(
             task.id,
         )
 
+    _invoke_unplanned_findings(
+        project=project,
+        state=state,
+        worker_slug=worker_slug,
+        tasks=tasks,
+        context_dir=context_dir,
+        read_files=read_files,
+        repo_root=repo_root,
+        backend=backend,
+    )
+
     logger.info(
         "Worker '%s' completed all %d repository task(s)",
         worker_slug,
@@ -1076,116 +1115,12 @@ def _invoke_repository_worker(
     return produced, action_metadata
 
 
-def _extract_pr_action_metadata(
-    artifact_path: Path,
-) -> dict[str, str]:
-    """Extract action metadata from the trailing pr-actions block.
-
-    The PR description remains normal Markdown. Runtime action parameters
-    are read from the final fenced block:
-
-        ```pr-actions
-        commit_message: "feat: example"
-        pr_title: "Example PR"
-        ```
-
-    commit_message is always required.
-
-    pr_title is optional because it may be omitted when updating an
-    existing pull request.
-    """
-
-    content = artifact_path.read_text(
-        encoding="utf-8",
-    )
-
-    match = _PR_ACTIONS_BLOCK_RE.search(
-        content
-    )
-
-    if match is None:
-        raise WorkerOutputError(
-            source="artifact-validation",
-            reason=(
-                "pr-description.md must end with a "
-                "```pr-actions metadata block"
-            ),
-        )
-
-    raw_metadata = match.group(
-        "content"
-    )
-
-    try:
-        metadata = yaml.safe_load(
-            raw_metadata
-        )
-    except yaml.YAMLError as exc:
-        raise WorkerOutputError(
-            source="artifact-validation",
-            reason=(
-                "Unable to parse pr-actions metadata: "
-                f"{exc}"
-            ),
-        ) from exc
-
-    if not isinstance(metadata, dict):
-        raise WorkerOutputError(
-            source="artifact-validation",
-            reason=(
-                "pr-actions metadata must contain a YAML mapping"
-            ),
-        )
-
-    commit_message = metadata.get(
-        "commit_message"
-    )
-
-    if (
-        not isinstance(commit_message, str)
-        or not commit_message.strip()
-    ):
-        raise WorkerOutputError(
-            source="artifact-validation",
-            reason=(
-                "pr-actions metadata must contain a "
-                "non-empty commit_message"
-            ),
-        )
-
-    action_metadata = {
-        "commit_message": commit_message.strip(),
-    }
-
-    pr_title = metadata.get(
-        "pr_title"
-    )
-
-    if pr_title is not None:
-        if (
-            not isinstance(pr_title, str)
-            or not pr_title.strip()
-        ):
-            raise WorkerOutputError(
-                source="artifact-validation",
-                reason=(
-                    "pr_title must be a non-empty string "
-                    "when present"
-                ),
-            )
-
-        action_metadata["pr_title"] = (
-            pr_title.strip()
-        )
-
-    return action_metadata
-
 def invoke_worker(
     project: RuntimeProject,
     workflow: WorkflowSpec,
     state: StateSpec,
     ticket_key: str,
-    backend: LLMBackend,
+    backend: AgentBackend,
     context_strategy: ContextStrategy | None = None,
 ) -> tuple[dict[str, str], dict[str, str]]:
     """Execute the worker assigned to one workflow state.
@@ -1224,16 +1159,6 @@ def invoke_worker(
 
     worker = project.workers.get(worker_slug)
 
-    model = project.model_for_agent(
-        worker_slug
-    )
-
-    logger.debug(
-        "Worker '%s' uses model: %s",
-        worker_slug,
-        model,
-    )
-
     repo_root = project.core_dir.parent
 
     artifacts_dir = project.artifacts_dir(
@@ -1266,7 +1191,6 @@ def invoke_worker(
             state=state,
             worker_slug=worker_slug,
             worker=worker,
-            model=model,
             read_files=read_files,
             artifacts_dir=artifacts_dir,
             repo_root=repo_root,
@@ -1280,7 +1204,6 @@ def invoke_worker(
         ticket_key=ticket_key,
         worker_slug=worker_slug,
         worker=worker,
-        model=model,
         read_files=read_files,
         repo_root=repo_root,
         backend=backend,
@@ -1300,55 +1223,74 @@ def _invoke_coder_attempt(
     ticket_key: str,
     worker_slug: str,
     worker,
-    model: str,
     read_files: list[Path],
     repo_root: Path,
-    backend: LLMBackend,
+    backend: AgentBackend,
 ) -> tuple[dict[str, str], dict[str, str]]:
     """Run one repository-editing attempt and classify its outcome.
 
-    Two outcomes count as a failed attempt, regardless of backend:
-    - the backend raised BackendInvocationError (timeout, process exit,
-      provider error), reported as ``llm-error``;
-    - no plan task changed its file (task path), or the fix pass changed
-      nothing, reported as ``empty-diff``. This is a deterministic check on
-      file contents.
+    The attempt runs in one of three modes:
+
+    - a fix pass, when the pending feedback reports failed tests or lint;
+    - ``implement_strategy: plan`` (default): one pass over the whole plan;
+    - ``implement_strategy: task``: one invocation per plan task.
+
+    These outcomes count as a failed attempt, whatever the driver:
+    ``llm-error`` (the agent run failed), ``out-of-scope-edit``,
+    ``untouched-tasks`` (plan mode), and ``empty-diff`` (nothing changed).
     """
     tasks = _load_repository_tasks(
         project=project,
         ticket_key=ticket_key,
     )
 
-    target_paths = list(
-        dict.fromkeys(
-            _resolve_task_target(task=task, repo_root=repo_root)
-            for task in tasks
-        )
+    plan_path = project.artifacts_dir(ticket_key) / "plan.yaml"
+    context_dir = project.context_dir(ticket_key=ticket_key)
+
+    ensure_baseline(
+        context_dir=context_dir,
+        repo_root=repo_root,
+        plan_path=plan_path,
     )
 
-    context_dir = project.context_dir(ticket_key=ticket_key)
+    target_paths = _plan_targets(tasks, repo_root)
+
     pending_verification = _has_verification_feedback(context_dir, state.name)
     prior_feedback = _read_feedback(context_dir, state.name) if pending_verification else None
 
     before = _snapshot_files(target_paths)
 
+    strategy = project.execution.implement_strategy
+    logger.info("Implement strategy: %s", "fix" if pending_verification else strategy)
+
     try:
-        result = _invoke_repository_worker(
-            project=project,
-            workflow=workflow,
-            state=state,
-            ticket_key=ticket_key,
-            worker_slug=worker_slug,
-            worker=worker,
-            model=model,
-            read_files=read_files,
-            repo_root=repo_root,
-            backend=backend,
-        )
-    except BackendInvocationError as exc:
+        if strategy == "task" or pending_verification:
+            result = _invoke_repository_worker(
+                project=project,
+                workflow=workflow,
+                state=state,
+                ticket_key=ticket_key,
+                worker_slug=worker_slug,
+                worker=worker,
+                read_files=read_files,
+                repo_root=repo_root,
+                backend=backend,
+            )
+        else:
+            result = _invoke_plan_pass(
+                project=project,
+                state=state,
+                ticket_key=ticket_key,
+                worker_slug=worker_slug,
+                tasks=tasks,
+                read_files=read_files,
+                repo_root=repo_root,
+                backend=backend,
+            )
+    except AgentInvocationError as exc:
         raise WorkerOutputError(
             source="llm-error",
-            reason=f"Coder backend call failed: {exc}",
+            reason=f"Coder run failed: {exc}",
         ) from exc
 
     if _snapshot_files(target_paths) == before:
@@ -1360,6 +1302,17 @@ def _invoke_coder_attempt(
                 reason=f"{prior_feedback.get('reason', '')} The repair made no changes.".strip(),
                 details=list(prior_feedback.get("details", [])),
             )
+        if previous_work_is_complete(
+            context_dir=context_dir,
+            state_name=state.name,
+            repo_root=repo_root,
+            plan_path=plan_path,
+        ):
+            logger.info(
+                "No changes in this attempt, but the previous attempt's work is complete; "
+                "accepting it"
+            )
+            return result
         raise WorkerOutputError(
             source="empty-diff",
             reason=(
@@ -1369,3 +1322,300 @@ def _invoke_coder_attempt(
         )
 
     return result
+
+
+def _plan_targets(tasks: Sequence[RepositoryTask], repo_root: Path) -> list[Path]:
+    """Return each distinct plan target path, creating parents for create tasks."""
+
+    root = repo_root.resolve()
+    targets: list[Path] = []
+    for task in tasks:
+        target = (root / task.file_path).resolve()
+        if task.edit_mode == "create":
+            target.parent.mkdir(parents=True, exist_ok=True)
+        if target not in targets:
+            targets.append(target)
+    return targets
+
+
+def _edit_scope(
+    tasks: Sequence[RepositoryTask],
+    repo_root: Path,
+    context_dir: Path,
+) -> list[Path]:
+    """Return plan targets plus the ticket's kept unplanned files."""
+
+    targets = _plan_targets(tasks, repo_root)
+    root = repo_root.resolve()
+    for rel in sorted(active_deviations(context_dir, root)):
+        path = (root / rel).resolve()
+        if path not in targets:
+            targets.append(path)
+    return targets
+
+
+def _settle(
+    *,
+    project: RuntimeProject,
+    scope,
+    allowed: set[Path],
+    tasks: Sequence[RepositoryTask],
+    context_dir: Path,
+    state_name: str,
+    protected: frozenset[str] = frozenset(),
+) -> ScopeDecision:
+    return settle_scope(
+        scope,
+        allowed=allowed,
+        plan_files={task.file_path for task in tasks},
+        context_dir=context_dir,
+        state_name=state_name,
+        settings=project.execution.scope,
+        protected=protected,
+    )
+
+
+# Failures after which the planned edits on disk may already be complete.
+_KEPT_WORK_SOURCES = frozenset({"out-of-scope-edit", "llm-error", "empty-diff"})
+
+
+def previous_work_is_complete(
+    *,
+    context_dir: Path,
+    state_name: str,
+    repo_root: Path,
+    plan_path: Path,
+    task_id: str | None = None,
+) -> bool:
+    """True when a retry that changed nothing still has nothing left to do.
+
+    After an out-of-scope, backend, or no-change failure, the planned edits
+    of earlier attempts stay on disk. If every task (or ``task_id``) has
+    already changed its file since the baseline and no review finding is
+    open, a retry that changes nothing has not failed.
+    """
+
+    feedback = _read_feedback(context_dir, state_name)
+    if not feedback or feedback.get("source") not in _KEPT_WORK_SOURCES:
+        return False
+    if task_id is not None and feedback.get("resume_from") not in (None, task_id):
+        return False
+    if open_findings(read_findings(context_dir, state_name)):
+        return False
+
+    untouched = check_scope(
+        context_dir=context_dir,
+        repo_root=repo_root,
+        plan_path=plan_path,
+    ).untouched_tasks
+    return task_id not in untouched if task_id is not None else not untouched
+
+
+def _invoke_unplanned_findings(
+    *,
+    project: RuntimeProject,
+    state: StateSpec,
+    worker_slug: str,
+    tasks: Sequence[RepositoryTask],
+    context_dir: Path,
+    read_files: list[Path],
+    repo_root: Path,
+    backend: AgentBackend,
+) -> None:
+    """Task mode: address review findings on kept unplanned files.
+
+    Such files have no plan task, so the per-task loop never edits them.
+    """
+
+    task_files = {task.file_path for task in tasks}
+    extra = [
+        item
+        for item in open_findings(read_findings(context_dir, state.name))
+        if item["file"] not in task_files
+    ]
+    if not extra:
+        return
+
+    root = repo_root.resolve()
+    edit_files = sorted({(root / item["file"]).resolve() for item in extra})
+
+    logger.info(
+        "Worker '%s' addressing %d finding(s) on unplanned files",
+        worker_slug,
+        len(extra),
+    )
+
+    scope = capture_scope(repo_root)
+    before = _snapshot_files(edit_files)
+
+    try:
+        backend.edit_repository(
+            role=worker_slug,
+            instructions=project.agent_path(worker_slug),
+            read_files=read_files,
+            edit_files=edit_files,
+            repo_root=repo_root,
+            brief=(
+                "The reviewer requested changes to files outside plan.yaml. Address each "
+                "finding; revert the file if the finding asks for it:\n"
+                + "\n".join(f"- {item['file']}: {item['instruction']}" for item in extra)
+            ),
+        )
+    except AgentInvocationError as exc:
+        revert_out_of_scope(scope, allowed=set(edit_files))
+        raise WorkerOutputError(
+            source="llm-error",
+            reason=f"Fixing findings on unplanned files failed: {exc}",
+        ) from exc
+    except Exception:
+        revert_out_of_scope(scope, allowed=set(edit_files))
+        raise
+
+    decision = _settle(
+        project=project,
+        scope=scope,
+        allowed=set(edit_files),
+        tasks=tasks,
+        context_dir=context_dir,
+        state_name=state.name,
+        protected=frozenset(task_files),
+    )
+    if decision.rejected:
+        raise WorkerOutputError(
+            source="out-of-scope-edit",
+            reason=f"These changes were reverted: {decision.rejection_summary()}.",
+        )
+
+    if _snapshot_files(edit_files) == before:
+        raise WorkerOutputError(
+            source="empty-diff",
+            reason=(
+                "The coder made no changes for the findings on "
+                + ", ".join(item["file"] for item in extra)
+                + "."
+            ),
+        )
+
+    for item in extra:
+        set_finding_status(
+            context_dir=context_dir,
+            state_name=state.name,
+            file=item["file"],
+            status=FINDING_ADDRESSED,
+            only_from=OPEN_FINDING_STATUSES,
+        )
+
+
+def plan_brief(tasks: Sequence[RepositoryTask], findings: Sequence[dict]) -> str:
+    """Describe a whole-plan coder pass. Shared with ``jira2pr next``."""
+
+    checklist = "\n".join(
+        f"- [ ] {task.id} ({task.edit_mode} {task.file_path})" for task in tasks
+    )
+    brief = (
+        "Implement every task and test in plan.yaml in this single session, in dependency "
+        "order. Each task must change its file_path as its edit_mode says. Checklist:\n"
+        f"{checklist}"
+    )
+    if findings:
+        brief += (
+            "\n\nThe reviewer requested changes. Address each finding; other planned work "
+            "is already done and should be left as it is:\n"
+            + "\n".join(f"- {item['file']}: {item['instruction']}" for item in findings)
+        )
+    return brief
+
+
+def _invoke_plan_pass(
+    *,
+    project: RuntimeProject,
+    state: StateSpec,
+    ticket_key: str,
+    worker_slug: str,
+    tasks: list[RepositoryTask],
+    read_files: list[Path],
+    repo_root: Path,
+    backend: AgentBackend,
+) -> tuple[dict[str, str], dict[str, str]]:
+    """Implement the whole plan in one invocation.
+
+    Afterwards, changes outside the plan's files are reverted (and fail the
+    attempt), and every task must have changed its file relative to the
+    implementation baseline.
+    """
+
+    context_dir = project.context_dir(ticket_key=ticket_key)
+    findings = open_findings(read_findings(context_dir, state.name))
+    edit_files = _edit_scope(tasks, repo_root, context_dir)
+
+    logger.info(
+        "Worker '%s' implementing the whole plan: %d task(s), %d file(s)",
+        worker_slug,
+        len(tasks),
+        len(edit_files),
+    )
+
+    scope = capture_scope(repo_root)
+
+    try:
+        backend.edit_repository(
+            role=worker_slug,
+            instructions=project.agent_path(worker_slug),
+            read_files=read_files,
+            edit_files=edit_files,
+            repo_root=repo_root,
+            brief=plan_brief(tasks, findings),
+        )
+    except Exception:
+        revert_out_of_scope(scope, allowed=set(edit_files))
+        raise
+
+    decision = _settle(
+        project=project,
+        scope=scope,
+        allowed=set(edit_files),
+        tasks=tasks,
+        context_dir=context_dir,
+        state_name=state.name,
+    )
+    if decision.rejected:
+        raise WorkerOutputError(
+            source="out-of-scope-edit",
+            reason=(
+                "The coder may edit only plan.yaml file_path targets, plus a few unplanned "
+                f"files within the scope limits. These changes were reverted: "
+                f"{decision.rejection_summary()}. The planned work was kept; do not "
+                "repeat the commands or edits that changed those files."
+            ),
+        )
+
+    report = check_scope(
+        context_dir=context_dir,
+        repo_root=repo_root,
+        plan_path=project.artifacts_dir(ticket_key) / "plan.yaml",
+    )
+    if report.untouched_tasks:
+        by_id = {task.id: task for task in tasks}
+        raise WorkerOutputError(
+            source="untouched-tasks",
+            reason=(
+                "These plan tasks made no change to their file: "
+                + ", ".join(report.untouched_tasks)
+            ),
+            details=[
+                f"{task_id}: {by_id[task_id].edit_mode} {by_id[task_id].file_path}"
+                for task_id in report.untouched_tasks
+                if task_id in by_id
+            ],
+        )
+
+    for item in findings:
+        set_finding_status(
+            context_dir=context_dir,
+            state_name=state.name,
+            file=item["file"],
+            status=FINDING_ADDRESSED,
+            only_from=OPEN_FINDING_STATUSES,
+        )
+
+    return {}, {}

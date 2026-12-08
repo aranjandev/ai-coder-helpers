@@ -1,7 +1,8 @@
-"""End-to-end tests for the runtime platform adapter (LiteLLM + Aider backend)."""
+"""End-to-end tests for the runtime (headless) platform adapter."""
 
 from pathlib import Path
 
+import yaml
 from assembler.platforms.runtime import RuntimeAssembler
 from assembler.registry import CanonicalRegistry
 from assembler.validator import validate
@@ -34,19 +35,29 @@ def test_runtime_integrations_generated(tmp_path):
     assert (out / ".jira2pr/runtime/integrations/jira.py").exists()
 
 
-def test_aider_cli_files_generated(tmp_path):
+def test_no_legacy_backend_config_generated(tmp_path):
     out = _assemble(tmp_path)
-    assert (out / ".aider.conf.yml").exists()
-    assert (out / ".aiderignore").exists()
+    assert not (out / ".jira2pr/config/runtime.yaml").exists()
+    assert not (out / ".jira2pr/runtime/backends").exists()
 
 
-def test_runtime_config_has_models_and_backends(tmp_path):
+def test_execution_config_defaults_to_copilot_cli(tmp_path):
     out = _assemble(tmp_path)
-    content = (out / ".jira2pr/config/runtime.yaml").read_text()
-    assert "backend: jira2pr" in content
-    assert "models:" in content
-    assert "repository: aider" in content
-    assert "orchestrator" not in content
+    config = yaml.safe_load((out / ".jira2pr/config/execution.yaml").read_text())
+    assert config["default_driver"] == "copilot-cli"
+    assert config["implement_strategy"] == "plan"
+    assert "orchestrator" not in config["drivers"]["copilot-cli"]["models"]
+    assert config["drivers"]["claude-code"]["models"]["coder"]
+
+
+def test_agent_bodies_inline_their_artifact_schema(tmp_path):
+    out = _assemble(tmp_path)
+    planner = (out / ".jira2pr/agents/planner.md").read_text()
+    assert "## Output Schema" in planner
+    assert "jira2pr validate-artifact" in planner
+    assert "tasks:" in planner
+    coder = (out / ".jira2pr/agents/coder.md").read_text()
+    assert "## Output Schema" not in coder
 
 
 def test_core_package_shared_with_copilot(tmp_path):
@@ -79,13 +90,13 @@ def test_project_instructions_generated_at_root(tmp_path):
     assert "### Agent Roster" in content
 
 
-def test_orchestrator_excluded_from_aider_roster(tmp_path):
+def test_orchestrator_excluded_from_runtime_roster(tmp_path):
     out = _assemble(tmp_path)
     content = (out / "AGENTS.md").read_text()
-    # Orchestrator row should not appear in the roster table for Aider
+    # The executor drives headless runs, so the orchestrator is not listed.
     assert "| **orchestrator**" not in content
     # But other agents should still be there
     assert "| **coder**" in content
     assert "| **supervisor**" in content
-    # The static prose can still mention orchestrator (explaining Copilot vs Aider difference)
+    # The static prose can still mention the orchestrator (it explains Steps mode).
     # but the dynamic roster table should exclude it

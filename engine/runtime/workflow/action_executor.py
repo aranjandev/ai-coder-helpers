@@ -22,7 +22,7 @@ from assembler.model import StateSpec
 
 from runtime.capabilities import CapabilityError, resolve
 from runtime.logging_config import get_logger
-from runtime.workflow.evidence import planned_changed_files
+from runtime.workflow.deviations import authorized_files
 from runtime.workflow.loader import RuntimeProject
 
 logger = get_logger("workflow.action_executor")
@@ -464,7 +464,7 @@ def _write_commit_manifest(
     ticket_key: str,
     repo_root: Path,
 ) -> Path:
-    """Write the plan-authorized commit file list."""
+    """Write the commit file list: plan targets plus kept unplanned files."""
 
     repo_root = repo_root.resolve()
 
@@ -473,8 +473,9 @@ def _write_commit_manifest(
         / "plan.yaml"
     )
 
-    commit_files = planned_changed_files(
+    commit_files = authorized_files(
         plan_path=plan_path,
+        context_dir=project.context_dir(ticket_key),
         repo_root=repo_root,
     )
 
@@ -515,7 +516,7 @@ def _write_commit_manifest(
     )
 
     logger.info(
-        "Commit manifest contains %d plan-authorized file(s)",
+        "Commit manifest contains %d authorized file(s)",
         len(relative_paths),
     )
 

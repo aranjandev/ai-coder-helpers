@@ -7,7 +7,7 @@ agents:
   artifact_schema: null
 - slug: supervisor
   kind: supervisor
-  artifact_schema: null
+  artifact_schema: supervisor.schema.json
 - slug: jira-reader
   kind: worker
   artifact_schema: requirements-schema.md

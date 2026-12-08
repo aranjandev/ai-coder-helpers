@@ -2,8 +2,8 @@
 
 A coder invocation is given one editable file (or, for fix passes, the plan's
 files). Backends can still edit other files. This module records the working
-tree before the invocation and, afterwards, reverts every change outside the
-allowed set, so a rejected attempt leaves nothing behind.
+tree before the invocation and, afterwards, finds and reverts changes outside
+the allowed set. ``deviations.py`` decides which of those changes may be kept.
 """
 
 from __future__ import annotations
@@ -16,6 +16,9 @@ from runtime.logging_config import get_logger
 
 logger = get_logger("workflow.task_scope")
 
+# Written by jira2pr itself while an agent runs; never an agent's edit.
+RUNTIME_DATA_PREFIXES = (".jira2pr/logs/", ".jira2pr/context/", ".jira2pr/state/")
+
 
 @dataclass(frozen=True)
 class ScopeSnapshot:
@@ -27,44 +30,61 @@ class ScopeSnapshot:
 
 def capture_scope(repo_root: Path) -> ScopeSnapshot:
     root = repo_root.resolve()
-    contents = {rel: _read(root / rel) for rel in _changed_paths(root)}
+    contents = {rel: _read(root / rel) for rel in changed_paths(root)}
     return ScopeSnapshot(repo_root=root, contents=contents)
+
+
+def find_out_of_scope(snapshot: ScopeSnapshot, allowed: set[Path]) -> list[str]:
+    """Return repo-relative paths outside ``allowed`` that changed since capture."""
+    root = snapshot.repo_root
+    allowed_rel = {_relative(root, path) for path in allowed}
+
+    current = changed_paths(root)
+    candidates = {
+        rel
+        for rel in (set(snapshot.contents) | current) - allowed_rel
+        if not rel.startswith(RUNTIME_DATA_PREFIXES)
+    }
+
+    changed: list[str] = []
+    for rel in sorted(candidates):
+        if rel in snapshot.contents:
+            if _read(root / rel) == snapshot.contents[rel]:
+                continue
+        elif rel not in current:
+            continue
+        changed.append(rel)
+    return changed
+
+
+def revert_paths(snapshot: ScopeSnapshot, paths: list[str]) -> None:
+    """Restore each repo-relative path to its pre-invocation state.
+
+    Files that were already dirty at capture time are restored to their
+    captured bytes. Files that were clean are restored from git HEAD, or
+    removed when git does not track them.
+    """
+    root = snapshot.repo_root
+    for rel in paths:
+        path = root / rel
+        if rel in snapshot.contents:
+            _restore_bytes(path, snapshot.contents[rel])
+        else:
+            _restore_from_head(root, rel, path)
+        logger.warning("Reverted out-of-scope change: %s", rel)
 
 
 def revert_out_of_scope(snapshot: ScopeSnapshot, allowed: set[Path]) -> list[str]:
     """Restore every file outside ``allowed`` to its pre-invocation state.
 
-    Returns the repo-relative paths that were reverted. Files that were already
-    dirty at capture time are restored to their captured bytes. Files that were
-    clean are restored from git HEAD, or removed when git does not track them.
+    Returns the repo-relative paths that were reverted.
     """
-    root = snapshot.repo_root
-    allowed_rel = {_relative(root, path) for path in allowed}
-
-    current = _changed_paths(root)
-    candidates = (set(snapshot.contents) | current) - allowed_rel
-
-    reverted: list[str] = []
-    for rel in sorted(candidates):
-        path = root / rel
-
-        if rel in snapshot.contents:
-            before = snapshot.contents[rel]
-            if _read(path) == before:
-                continue
-            _restore_bytes(path, before)
-        else:
-            if rel not in current:
-                continue
-            _restore_from_head(root, rel, path)
-
-        reverted.append(rel)
-        logger.warning("Reverted out-of-scope change: %s", rel)
-
+    reverted = find_out_of_scope(snapshot, allowed)
+    revert_paths(snapshot, reverted)
     return reverted
 
 
-def _changed_paths(root: Path) -> set[str]:
+def changed_paths(root: Path) -> set[str]:
     result = subprocess.run(
         ["git", "-C", str(root), "status", "--porcelain", "-z", "--untracked-files=all"],
         capture_output=True,

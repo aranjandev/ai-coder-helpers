@@ -40,6 +40,10 @@ states:
 
   plan:
     worker: planner
+    # Pause after a successful plan until a human runs `jira2pr approve`
+    # (or `approve --reject --feedback ...`, which re-enters this state).
+    # Skipped only when requirements.md says "Plan Approval Required: No".
+    approval: true
     produces:
       - plan.yaml
     consumes:
@@ -112,7 +116,11 @@ states:
       - review.md
     produces:
       - pr-description.md
-
+    # pr-description.md is validated deterministically (sections and the
+    # pr-actions block); the state succeeds when git.commit, git.push and
+    # pr.create/pr.update succeed. No supervisor judgment is needed.
+    validation:
+      supervisor: false
     transitions:
       success: done
       failure: submit

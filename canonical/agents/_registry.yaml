@@ -24,14 +24,15 @@ agents:
     name: orchestrator
     kind: orchestrator
     description: >
-      Drives a workflow from its initial state to a terminal state: invokes
-      the worker for each state, invokes supervisor to evaluate the worker's
-      output, applies transition/retry/escalation logic, and persists
-      workflow state.
+      Drives a jira2pr workflow from an IDE session, either by delegating to
+      `jira2pr run` or by relaying `jira2pr next` steps to sub-agents and
+      recording results with `jira2pr record`. The jira2pr executor owns
+      transitions, retries, validation and state.
 
   - slug: supervisor
     name: supervisor
     kind: supervisor
+    artifact_schema: supervisor.schema.json
     description: >
       Evaluates worker outputs against workflow success criteria and returns
       structured outcomes. Workflow definitions determine how those outcomes

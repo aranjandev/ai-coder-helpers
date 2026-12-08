@@ -1,10 +1,42 @@
-"""Validation for generated workflow artifacts."""
+"""Deterministic validation for generated workflow artifacts.
+
+Every execution mode runs these checks before any LLM judge sees an
+artifact, and workers can run them on their own output through
+``jira2pr validate-artifact``.
+"""
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import yaml
+
+from runtime.workflow.approval import (
+    APPROVAL_FIELD_VALUES,
+    metadata_approval_value,
+)
+from runtime.workflow.review import (
+    ReviewDecisionError,
+    load_review_decision,
+    planned_file_paths,
+)
+
+_PR_ACTIONS_BLOCK_RE = re.compile(
+    r"```pr-actions\s*\n"
+    r"(?P<content>.*?)"
+    r"\n```\s*$",
+    re.DOTALL,
+)
+
+_H2_HEADING_RE = re.compile(r"^##\s+(?P<title>.+?)\s*$", re.MULTILINE)
+
+# Sections the runtime and downstream workers depend on. Other schema
+# sections may be omitted, as the schemas allow.
+REQUIRED_SECTIONS: dict[str, tuple[str, ...]] = {
+    "requirements.md": ("Requirements",),
+    "pr-description.md": ("Summary",),
+}
 
 
 class ArtifactValidationError(ValueError):
@@ -14,8 +46,15 @@ class ArtifactValidationError(ValueError):
 def validate_plan(
     plan_path: Path,
     repo_root: Path,
+    *,
+    check_targets: bool = True,
 ) -> dict:
-    """Parse and validate a generated plan.yaml."""
+    """Parse and validate a generated plan.yaml.
+
+    ``check_targets`` verifies that modify/delete targets exist and create
+    targets do not. Disable it after implementation has started, when
+    create targets legitimately exist.
+    """
 
     try:
         data = yaml.safe_load(
@@ -44,6 +83,7 @@ def validate_plan(
         kind="implementation",
         repo_root=repo_root,
         seen_ids=seen_ids,
+        check_targets=check_targets,
     )
 
     _validate_plan_section(
@@ -52,6 +92,7 @@ def validate_plan(
         kind="test",
         repo_root=repo_root,
         seen_ids=seen_ids,
+        check_targets=check_targets,
     )
 
     return data
@@ -64,6 +105,7 @@ def _validate_plan_section(
     kind: str,
     repo_root: Path,
     seen_ids: set[str],
+    check_targets: bool,
 ) -> None:
     """Validate one executable section of plan.yaml."""
 
@@ -207,13 +249,13 @@ def _validate_plan_section(
                 f"{file_path}"
             ) from exc
 
-        if edit_mode in {"modify", "delete"} and not target.is_file():
+        if check_targets and edit_mode in {"modify", "delete"} and not target.is_file():
             raise ArtifactValidationError(
                 f"{prefix}: {edit_mode} target does not exist: "
                 f"{file_path}"
             )
 
-        if edit_mode == "create" and target.exists():
+        if check_targets and edit_mode == "create" and target.exists():
             raise ArtifactValidationError(
                 f"{prefix}: create target already exists: "
                 f"{file_path}"
@@ -223,13 +265,144 @@ def _validate_plan_section(
         seen_ids.add(task_id)
 
 
+def parse_pr_actions(path: Path) -> dict[str, str]:
+    """Return the action metadata from the trailing ``pr-actions`` block.
+
+    ``commit_message`` is required. ``pr_title`` is optional because it is
+    omitted when an existing pull request is updated.
+    """
+
+    match = _PR_ACTIONS_BLOCK_RE.search(path.read_text(encoding="utf-8"))
+
+    if match is None:
+        raise ArtifactValidationError(
+            f"{path.name} must end with a ```pr-actions metadata block"
+        )
+
+    try:
+        metadata = yaml.safe_load(match.group("content"))
+    except yaml.YAMLError as exc:
+        raise ArtifactValidationError(
+            f"Unable to parse pr-actions metadata: {exc}"
+        ) from exc
+
+    if not isinstance(metadata, dict):
+        raise ArtifactValidationError(
+            "pr-actions metadata must contain a YAML mapping"
+        )
+
+    commit_message = metadata.get("commit_message")
+
+    if not isinstance(commit_message, str) or not commit_message.strip():
+        raise ArtifactValidationError(
+            "pr-actions metadata must contain a non-empty commit_message"
+        )
+
+    result = {"commit_message": commit_message.strip()}
+
+    pr_title = metadata.get("pr_title")
+
+    if pr_title is not None:
+        if not isinstance(pr_title, str) or not pr_title.strip():
+            raise ArtifactValidationError(
+                "pr_title must be a non-empty string when present"
+            )
+        result["pr_title"] = pr_title.strip()
+
+    return result
+
+
+def validate_markdown_sections(path: Path, required: tuple[str, ...]) -> None:
+    """Require a leading heading and the given level-2 sections."""
+
+    text = path.read_text(encoding="utf-8")
+    stripped = text.lstrip()
+
+    if not stripped:
+        raise ArtifactValidationError(f"{path.name} is empty")
+
+    if not stripped.startswith("#"):
+        raise ArtifactValidationError(
+            f"{path.name} must start with a Markdown heading; remove any "
+            "preamble text before the first heading"
+        )
+
+    present = {
+        match.group("title").strip().lower()
+        for match in _H2_HEADING_RE.finditer(text)
+    }
+
+    missing = [title for title in required if title.lower() not in present]
+
+    if missing:
+        raise ArtifactValidationError(
+            f"{path.name} is missing required section(s): "
+            + ", ".join(f"'## {title}'" for title in missing)
+        )
+
+
+def validate_plan_approval_field(path: Path) -> None:
+    """Reject an unrecognized ``Plan Approval Required`` value in Ticket Metadata.
+
+    The field is optional. When absent, the executor requires plan approval.
+    """
+
+    value = metadata_approval_value(path.read_text(encoding="utf-8"))
+
+    if value is not None and value.lower() not in APPROVAL_FIELD_VALUES:
+        raise ArtifactValidationError(
+            f"Ticket Metadata 'Plan Approval Required' must be Yes, No or "
+            f"Unspecified (found: {value!r})"
+        )
+
+
+def validate_review(path: Path) -> None:
+    """Validate review.md's trailing review-verdict block.
+
+    Finding files are checked against a sibling plan.yaml when one exists.
+    """
+
+    plan_path = path.parent / "plan.yaml"
+    allowed_files = planned_file_paths(plan_path) if plan_path.is_file() else None
+
+    try:
+        load_review_decision(path, allowed_files=allowed_files)
+    except ReviewDecisionError as exc:
+        raise ArtifactValidationError(str(exc)) from exc
+
+
 def validate_artifact(
     path: Path,
     *,
     repo_root: Path,
+    check_plan_targets: bool = True,
 ) -> None:
+    """Validate an artifact by its file name.
+
+    Raises ArtifactValidationError with an actionable message on failure.
+    Artifacts without specific rules only need to be non-empty.
+    """
+
+    if not path.is_file():
+        raise ArtifactValidationError(f"Artifact not found: {path}")
+
     if path.name == "plan.yaml":
-        validate_plan(
-            path,
-            repo_root,
-        )
+        validate_plan(path, repo_root, check_targets=check_plan_targets)
+        return
+
+    if path.name == "review.md":
+        validate_review(path)
+        return
+
+    if path.name in REQUIRED_SECTIONS:
+        validate_markdown_sections(path, REQUIRED_SECTIONS[path.name])
+
+    if path.name == "requirements.md":
+        validate_plan_approval_field(path)
+
+    if path.name == "pr-description.md":
+        parse_pr_actions(path)
+        return
+
+    if not path.read_text(encoding="utf-8").strip():
+        raise ArtifactValidationError(f"{path.name} is empty")

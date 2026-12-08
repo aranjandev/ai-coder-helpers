@@ -69,6 +69,10 @@ class StateSpec:
     # Name of a workflow-level budget (WorkflowSpec.budgets). When set, this
     # state's failures consume that shared budget instead of its own.
     budget: str | None = None
+    # True when a successful visit pauses the run until a human approves the
+    # state's artifact (e.g. plan.yaml). Whether the pause applies is decided by
+    # requirements.md ("Plan Approval Required"); a rejection re-enters this state.
+    approval: bool = False
     transitions: TransitionSpec = field(default_factory=TransitionSpec)
     terminal: bool = False
     outcome: str | None = None  # required when terminal is True: "success" | "escalated"

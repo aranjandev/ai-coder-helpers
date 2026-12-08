@@ -1,5 +1,5 @@
 """End-to-end tests for the workflow executor, driven entirely by MockBackend
-(no network, no real LLM/aider calls, no real git/test/lint subprocesses).
+(no network, no agent CLIs, no real git/test/lint subprocesses).
 """
 
 import json
@@ -11,13 +11,16 @@ import pytest
 from assembler.platforms.runtime import RuntimeAssembler
 from assembler.registry import CanonicalRegistry
 from assembler.writer import FileWriter
-from runtime.backends.base import BackendInvocationError
 from runtime.backends.mock import DEFAULT_PLAN, MockBackend
+from runtime.drivers.base import AgentInvocationError
+from runtime.workflow.approval import ApprovalError
+from runtime.workflow.deviations import ScopeDecision
 from runtime.workflow.executor import (
     WorkflowExecutor,
     effective_iteration_cap,
     plan_task_count,
 )
+from runtime.workflow.feedback import feedback_path
 from runtime.workflow.loader import RuntimeProject
 from runtime.workflow.state_manager import StateManager
 
@@ -86,6 +89,13 @@ def project(tmp_path):
 
 
 @pytest.fixture
+def task_project(project):
+    """A project whose coder runs one invocation per plan task."""
+    project.execution = replace(project.execution, implement_strategy="task")
+    return project
+
+
+@pytest.fixture
 def fake_subprocess():
     fake = FakeSubprocess()
     with patch("subprocess.run", side_effect=fake):
@@ -103,11 +113,11 @@ def test_happy_path_reaches_done(project, fake_subprocess):
     assert set(state.artifacts) == {"requirements.md", "plan.yaml", "review.md", "pr-description.md"}
 
     ops = [c["op"] for c in backend.calls]
-    # One edit per plan task/test; implement and review need no supervisor call.
-    assert ops.count("edit_repository") == 2
+    # One whole-plan coder pass; implement, review and submit need no supervisor call.
+    assert ops.count("edit_repository") == 1
     assert "fix_repository" not in ops
     assert [c["state"] for c in backend.calls if c["op"] == "produce_structured"] == [
-        "jira-ingest", "plan", "submit",
+        "jira-ingest", "plan",
     ]
 
 
@@ -225,10 +235,10 @@ def test_review_changes_requested_routes_to_implement_then_rereviews(project, fa
     assert state.status == "completed"
     ops = [c["op"] for c in backend.calls]
     assert "remediate_review" not in ops
-    # Review findings use the coder edit path. Only the finding's task re-runs
-    # (2 tasks on the first pass, then 1 for src/example.py).
+    # Review findings use the coder edit path: one whole-plan pass, then one
+    # pass that addresses the finding.
     assert "fix_repository" not in ops
-    assert ops.count("edit_repository") == 3
+    assert ops.count("edit_repository") == 2
     assert state.retry_counts == {"implement-cycle": 1}
     assert [h["state"] for h in state.history].count("review") == 2
 
@@ -287,7 +297,7 @@ class FlakyBackend(MockBackend):
     def _maybe_fail(self) -> None:
         if self.failures_left:
             self.failures_left -= 1
-            raise BackendInvocationError("Aider timed out after 600s")
+            raise AgentInvocationError("copilot-cli timed out after 600s")
 
     def edit_repository(self, **kwargs):
         self._maybe_fail()
@@ -298,10 +308,10 @@ class FlakyBackend(MockBackend):
         return super().fix_repository(**kwargs)
 
 
-def test_empty_diff_counts_as_implement_failure_and_escalates(project, fake_subprocess):
+def test_empty_diff_counts_as_implement_failure_and_escalates(task_project, fake_subprocess):
     # implement allows 4 attempts (canonical max_attempts). All produce no change, so it escalates.
     backend = NoEditBackend()
-    state = WorkflowExecutor(project, backend).start("feature", "PROJ-11")
+    state = WorkflowExecutor(task_project, backend).start("feature", "PROJ-11")
     assert state.status == "escalated"
     assert state.current_state == "human-review"
     assert state.retry_counts == {"implement:T1": 4}
@@ -310,22 +320,22 @@ def test_empty_diff_counts_as_implement_failure_and_escalates(project, fake_subp
     assert all("no changes" in h["notes"] for h in implement_history)
     assert "run-tests" not in [h["state"] for h in state.history]
     # After escalation, the feedback file still describes the latest failure.
-    feedback = json.loads((project.context_dir("PROJ-11") / "implement-feedback.json").read_text())
+    feedback = json.loads((task_project.context_dir("PROJ-11") / "implement-feedback.json").read_text())
     assert feedback["attempt"] == 4
     assert feedback["source"] == "empty-diff"
     assert feedback["resume_from"] == "T1"
     assert "made no changes" in feedback["reason"]
 
 
-def test_backend_error_counts_as_implement_failure_then_recovers(project, fake_subprocess):
+def test_backend_error_counts_as_implement_failure_then_recovers(task_project, fake_subprocess):
     backend = FlakyBackend()
-    state = WorkflowExecutor(project, backend).start("feature", "PROJ-12")
+    state = WorkflowExecutor(task_project, backend).start("feature", "PROJ-12")
     assert state.status == "completed"
     assert state.retry_counts == {"implement:T1": 1}
     failed = [h for h in state.history if h["state"] == "implement" and h["outcome"] == "failure"]
     assert len(failed) == 1
     assert "coder backend call failed" in failed[0]["notes"]
-    assert "Aider timed out" in failed[0]["notes"]
+    assert "timed out" in failed[0]["notes"]
     # Backend failures retry through the coder edit path, not the test-repair mode.
     assert "fix_repository" not in [c["op"] for c in backend.calls]
 
@@ -345,9 +355,9 @@ class SecondTaskNoOpBackend(MockBackend):
         return super().edit_repository(**kwargs)
 
 
-def test_task_without_change_fails_attempt_at_that_task(project, fake_subprocess):
+def test_task_without_change_fails_attempt_at_that_task(task_project, fake_subprocess):
     backend = SecondTaskNoOpBackend()
-    state = WorkflowExecutor(project, backend).start("feature", "PROJ-13")
+    state = WorkflowExecutor(task_project, backend).start("feature", "PROJ-13")
     assert state.status == "completed"
     assert state.retry_counts == {"implement:TEST1": 1}
     # Attempt 2 resumes at TEST1. T1's edit from attempt 1 is kept and not re-run.
@@ -367,13 +377,13 @@ class SecondTaskFailsOnceBackend(MockBackend):
     def edit_repository(self, **kwargs):
         self.edit_calls += 1
         if self.edit_calls == 2:
-            raise BackendInvocationError("Aider timed out after 600s")
+            raise AgentInvocationError("copilot-cli timed out after 600s")
         return super().edit_repository(**kwargs)
 
 
-def test_backend_error_resumes_at_failed_task(project, fake_subprocess):
+def test_backend_error_resumes_at_failed_task(task_project, fake_subprocess):
     backend = SecondTaskFailsOnceBackend()
-    state = WorkflowExecutor(project, backend).start("feature", "PROJ-14")
+    state = WorkflowExecutor(task_project, backend).start("feature", "PROJ-14")
     assert state.status == "completed"
     assert state.retry_counts == {"implement:TEST1": 1}
     # Attempt 1 made two calls (T1, then TEST1 failing). Attempt 2 made one call, for TEST1 only.
@@ -393,16 +403,16 @@ class FailsAtCallsBackend(MockBackend):
     def edit_repository(self, **kwargs):
         self.edit_calls += 1
         if self.edit_calls in self.fail_on:
-            raise BackendInvocationError("Aider timed out after 600s")
+            raise AgentInvocationError("copilot-cli timed out after 600s")
         return super().edit_repository(**kwargs)
 
 
-def test_each_task_has_its_own_attempt_budget(project, fake_subprocess):
+def test_each_task_has_its_own_attempt_budget(task_project, fake_subprocess):
     # Call 1 is T1 and fails. Attempt 2 resumes at T1 (call 2 succeeds), then TEST1
     # fails (call 3). Attempt 3 resumes at TEST1 (call 4 succeeds). Each task fails
     # once, so neither uses the other's budget and the run completes.
     backend = FailsAtCallsBackend(fail_on={1, 3})
-    state = WorkflowExecutor(project, backend).start("feature", "PROJ-16")
+    state = WorkflowExecutor(task_project, backend).start("feature", "PROJ-16")
     assert state.status == "completed"
     assert state.retry_counts == {"implement:T1": 1, "implement:TEST1": 1}
 
@@ -423,12 +433,12 @@ def test_failed_repair_keeps_verification_feedback(project, fake_subprocess):
     assert state.status == "escalated"
     assert state.retry_counts["implement"] == 4
     ops = [c["op"] for c in backend.calls]
-    assert ops.count("edit_repository") == 2
+    assert ops.count("edit_repository") == 1
     assert ops.count("fix_repository") == 4
     feedback = json.loads((project.context_dir("PROJ-15") / "implement-feedback.json").read_text())
     assert feedback["source"] == "verification"
     assert "The repair made no changes." in feedback["reason"]
-    assert "tests=FAIL" in feedback["reason"]
+    assert "Tests failed" in feedback["reason"]
 
 
 REVIEW_WITH_FINDING = """\
@@ -475,3 +485,297 @@ def test_failing_tests_reopen_a_finding_until_the_repair_fixes_it(project, fake_
     assert [c["op"] for c in backend.calls].count("fix_repository") == 1
     archived = sorted((project.context_dir("PROJ-18") / "archive").glob("implement-findings-*.json"))
     assert json.loads(archived[0].read_text())["findings"][0]["status"] == "addressed"
+
+
+def test_plan_mode_untouched_tasks_fail_the_attempt(project, fake_subprocess):
+    # Whole-plan pass that changes nothing: every task is reported untouched,
+    # retries re-run the whole plan, and one implement counter is used.
+    backend = NoEditBackend()
+    state = WorkflowExecutor(project, backend).start("feature", "PROJ-20")
+    assert state.status == "escalated"
+    assert state.retry_counts == {"implement": 4}
+    feedback = json.loads((project.context_dir("PROJ-20") / "implement-feedback.json").read_text())
+    assert feedback["source"] == "untouched-tasks"
+    assert "T1" in feedback["reason"] and "TEST1" in feedback["reason"]
+    assert feedback["resume_from"] is None
+    edits = [c for c in backend.calls if c["op"] == "edit_repository"]
+    assert len(edits) == 4
+    assert all(len(c["files"]) == 2 for c in edits)
+
+
+class PartialPlanBackend(MockBackend):
+    """Implements only the first plan file on its first pass."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.passes = 0
+
+    def edit_repository(self, **kwargs):
+        self.passes += 1
+        files = kwargs["edit_files"]
+        if self.passes == 1:
+            kwargs = {**kwargs, "edit_files": files[:1]}
+        return super().edit_repository(**kwargs)
+
+
+def test_plan_mode_retry_reports_only_untouched_task(project, fake_subprocess):
+    backend = PartialPlanBackend()
+    state = WorkflowExecutor(project, backend).start("feature", "PROJ-21")
+    assert state.status == "completed"
+    assert state.retry_counts == {"implement": 1}
+    failed = [h for h in state.history if h["state"] == "implement" and h["outcome"] == "failure"]
+    assert len(failed) == 1
+    assert "TEST1" in failed[0]["notes"] and "T1," not in failed[0]["notes"]
+
+
+class OutOfScopeBackend(MockBackend):
+    """Also writes a file outside the plan on every edit."""
+
+    def edit_repository(self, **kwargs):
+        (kwargs["repo_root"] / "stray.txt").write_text("stray\n", encoding="utf-8")
+        return super().edit_repository(**kwargs)
+
+
+def test_plan_mode_reverts_out_of_scope_edits(project, fake_subprocess):
+    rejected = ScopeDecision(rejected={"stray.txt": "protected path"})
+    with patch("runtime.workflow.worker_invoker.settle_scope", return_value=rejected) as settle:
+        state = WorkflowExecutor(project, OutOfScopeBackend()).start("feature", "PROJ-22")
+    assert settle.called
+    implement = [h for h in state.history if h["state"] == "implement"]
+    assert implement[0]["outcome"] == "failure"
+    assert "stray.txt (protected path)" in implement[0]["notes"]
+
+
+class EditsOnceBackend(MockBackend):
+    """Implements the plan on the first pass; later passes find nothing to do."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.passes = 0
+
+    def edit_repository(self, **kwargs):
+        self.passes += 1
+        if self.passes == 1:
+            return super().edit_repository(**kwargs)
+        self.calls.append({"op": "edit_repository", "files": [str(p) for p in kwargs["edit_files"]]})
+
+
+def test_retry_after_out_of_scope_failure_keeps_the_finished_work(project, fake_subprocess):
+    # Attempt 1 finishes the plan but also changes a file that gets reverted. The
+    # planned edits stay, so attempt 2 has nothing to change and must not fail.
+    decisions = iter([ScopeDecision(rejected={"stray.txt": "protected path"})])
+    with patch(
+        "runtime.workflow.worker_invoker.settle_scope",
+        side_effect=lambda *args, **kwargs: next(decisions, ScopeDecision()),
+    ):
+        state = WorkflowExecutor(project, EditsOnceBackend()).start("feature", "PROJ-23")
+
+    assert state.status == "completed"
+    assert state.retry_counts == {"implement": 1}
+    implement = [h["outcome"] for h in state.history if h["state"] == "implement"]
+    assert implement == ["failure", "success"]
+
+
+# ----------------------------------------------------------------------
+# Step protocol (jira2pr next / record)
+# ----------------------------------------------------------------------
+
+
+def _record_supervised(executor, key, outcome="success"):
+    assert executor.record(key)["outcome"] == "pending-evaluation"
+    evaluate = executor.next_action(key)
+    assert evaluate["action"] == "evaluate"
+    assert evaluate["agent"] == "supervisor"
+    Path(evaluate["decision_file"]).write_text(
+        json.dumps({"outcome": outcome, "reason": "r", "feedback": "", "violations": []}),
+        encoding="utf-8",
+    )
+    return executor.record(key)
+
+
+def test_step_protocol_round_trip(project, fake_subprocess):
+    from runtime.backends.mock import DEFAULT_REQUIREMENTS, DEFAULT_REVIEW
+
+    key = "PROJ-30"
+    executor = WorkflowExecutor(project, MockBackend())
+    executor.create("feature", key)
+
+    action = executor.next_action(key)
+    assert action["action"] == "invoke" and action["agent"] == "jira-reader"
+    assert "validate-artifact" in action["message"]
+    # Asking again before record returns the same step without a new visit.
+    assert executor.next_action(key)["attempt"] == action["attempt"] == 1
+    Path(action["output_file"]).write_text(DEFAULT_REQUIREMENTS, encoding="utf-8")
+    assert _record_supervised(executor, key)["next_state"] == "plan"
+
+    action = executor.next_action(key)
+    assert action["agent"] == "planner"
+    Path(action["output_file"]).write_text(DEFAULT_PLAN, encoding="utf-8")
+    assert _record_supervised(executor, key)["next_state"] == "implement"
+
+    action = executor.next_action(key)
+    assert action["agent"] == "coder"
+    assert len(action["write_scope"]) == 2
+    assert "T1" in action["message"] and "TEST1" in action["message"]
+    for path in action["write_scope"]:
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        Path(path).write_text("# implemented\n", encoding="utf-8")
+    assert executor.record(key)["next_state"] == "run-tests"
+
+    assert executor.next_action(key)["action"] == "record"
+    assert executor.record(key)["next_state"] == "review"
+
+    action = executor.next_action(key)
+    assert action["agent"] == "reviewer"
+    Path(action["output_file"]).write_text(DEFAULT_REVIEW, encoding="utf-8")
+    assert executor.record(key)["next_state"] == "submit"
+
+    state = StateManager(project.core_dir).load(key)
+    assert state.total_iterations == 5
+    assert [h["state"] for h in state.history] == ["jira-ingest", "plan", "implement", "run-tests", "review"]
+
+
+def test_step_protocol_reports_invalid_external_output(project, fake_subprocess):
+    key = "PROJ-31"
+    executor = WorkflowExecutor(project, MockBackend())
+    executor.create("feature", key)
+
+    with pytest.raises(Exception, match="Run `jira2pr next PROJ-31` first"):
+        executor.record(key)
+
+    action = executor.next_action(key)
+    Path(action["output_file"]).write_text("Here you go!\n\nno headings\n", encoding="utf-8")
+    result = executor.record(key)
+    assert result["outcome"] == "invalid_output"
+    assert result["next_state"] == "jira-ingest"
+
+    retry = executor.next_action(key)
+    assert retry["attempt"] == 2
+    assert "A previous attempt was rejected" in retry["message"]
+
+
+def test_step_protocol_flags_untouched_plan_tasks(project, fake_subprocess):
+    key = "PROJ-32"
+    sm = StateManager(project.core_dir)
+    sm.create(key, "feature", "implement")
+    artifacts = project.artifacts_dir(key)
+    artifacts.mkdir(parents=True, exist_ok=True)
+    (artifacts / "plan.yaml").write_text(DEFAULT_PLAN, encoding="utf-8")
+
+    executor = WorkflowExecutor(project, MockBackend())
+    action = executor.next_action(key)
+    first = Path(action["write_scope"][0])
+    first.parent.mkdir(parents=True, exist_ok=True)
+    first.write_text("# only the first task\n", encoding="utf-8")
+
+    result = executor.record(key)
+    assert result["outcome"] == "failure"
+    assert "TEST1" in result["reason"]
+    assert result["next_state"] == "implement"
+
+
+# ----------------------------------------------------------------------
+# Plan approval gate
+# ----------------------------------------------------------------------
+
+
+def _requirements_backend(approval_line: str | None) -> MockBackend:
+    metadata = f"\n## Ticket Metadata\n\n{approval_line}\n" if approval_line else ""
+    text = f"# Requirements\n{metadata}\n## Requirements\n\n- Add an example module.\n"
+    return MockBackend(artifact_responder=lambda name: text if name == "requirements.md" else None)
+
+
+def test_plan_approval_pauses_then_approve_and_resume_completes(project, fake_subprocess):
+    backend = _requirements_backend("- **Plan Approval Required:** Yes")
+    executor = WorkflowExecutor(project, backend)
+
+    state = executor.start("feature", "PROJ-40")
+    assert state.status == "awaiting_approval"
+    assert state.current_state == "implement"
+    assert [h["state"] for h in state.history] == ["jira-ingest", "plan"]
+    assert "edit_repository" not in [c["op"] for c in backend.calls]
+
+    # Resuming without approving must not continue.
+    assert executor.resume("PROJ-40").status == "awaiting_approval"
+
+    executor.approve("PROJ-40", approver="alice")
+    state = executor.resume("PROJ-40")
+    assert state.status == "completed"
+    assert state.metadata["approval"]["approved_by"] == "alice"
+    assert "plan-approval" in [h["state"] for h in state.history]
+
+
+def test_plan_approval_required_when_field_is_missing(project, fake_subprocess):
+    state = WorkflowExecutor(project, _requirements_backend(None)).start("feature", "PROJ-41")
+    assert state.status == "awaiting_approval"
+
+
+def test_plan_approval_not_required_is_recorded(project, fake_subprocess):
+    state = WorkflowExecutor(project, _requirements_backend("- Plan approval required: No")).start(
+        "feature", "PROJ-42"
+    )
+    assert state.status == "completed"
+    assert state.metadata["approval"]["mode"] == "not_required"
+
+
+def test_auto_approve_skips_the_pause_and_is_recorded(project, fake_subprocess):
+    executor = WorkflowExecutor(
+        project, _requirements_backend("- Plan approval required: Yes"), auto_approve=True
+    )
+    state = executor.start("feature", "PROJ-43")
+    assert state.status == "completed"
+    assert state.metadata["approval"]["mode"] == "auto"
+
+
+def test_plan_rejection_returns_to_plan_with_feedback(project, fake_subprocess):
+    backend = _requirements_backend("- Plan approval required: Yes")
+    executor = WorkflowExecutor(project, backend)
+    executor.start("feature", "PROJ-44")
+
+    with pytest.raises(ApprovalError):
+        executor.reject("PROJ-44", "  ")
+
+    state = executor.reject("PROJ-44", "Also cover the CLI.")
+    assert state.status == "active"
+    assert state.current_state == "plan"
+    assert state.retry_counts == {}
+    feedback = feedback_path(project.context_dir("PROJ-44"), "plan").read_text(encoding="utf-8")
+    assert "Also cover the CLI." in feedback
+
+    state = executor.resume("PROJ-44")
+    assert state.status == "awaiting_approval"
+    assert [h["state"] for h in state.history].count("plan") == 2
+
+
+def test_approve_requires_a_pending_approval(project, fake_subprocess):
+    executor = WorkflowExecutor(project, MockBackend())
+    executor.create("feature", "PROJ-45")
+    with pytest.raises(ApprovalError):
+        executor.approve("PROJ-45")
+
+
+def test_edited_plan_needs_approval_again(project, fake_subprocess):
+    executor = WorkflowExecutor(project, _requirements_backend("- Plan approval required: Yes"))
+    executor.start("feature", "PROJ-46")
+    executor.approve("PROJ-46")
+
+    plan = project.artifacts_dir("PROJ-46") / "plan.yaml"
+    plan.write_text(plan.read_text(encoding="utf-8") + "# edited\n", encoding="utf-8")
+
+    state = executor.resume("PROJ-46")
+    assert state.status == "awaiting_approval"
+    assert "changed after it was approved" in state.metadata["approval"]["reason"]
+
+
+def test_step_protocol_returns_await_approval(project, fake_subprocess):
+    key = "PROJ-47"
+    executor = WorkflowExecutor(project, _requirements_backend("- Plan approval required: Yes"))
+    executor.start("feature", key)
+
+    action = executor.next_action(key)
+    assert action["action"] == "await_approval"
+    assert action["artifact"].endswith("plan.yaml")
+    assert executor.next_action(key)["action"] == "await_approval"
+
+    executor.approve(key)
+    assert executor.next_action(key)["action"] != "await_approval"

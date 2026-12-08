@@ -1,0 +1,14 @@
+# canonical/platform-extras/claude/models.yaml
+#
+# Models written into .claude/agents/*.md frontmatter for interactive
+# Claude Code sessions. Headless runs use canonical/execution.yaml.
+
+models:
+  orchestrator: sonnet
+  jira-reader: haiku
+  researcher: sonnet
+  planner: opus
+  coder: sonnet
+  reviewer: opus
+  pr-author: haiku
+  supervisor: haiku

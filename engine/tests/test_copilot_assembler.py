@@ -60,6 +60,23 @@ def test_feature_prompt_generated(tmp_path):
     content = (out / ".github/prompts/feature.prompt.md").read_text()
     assert 'agent: "orchestrator"' in content
     assert "jira-ingest" in content
+    assert "jira2pr run feature <TICKET-KEY>" in content
+
+    steps = (out / ".github/prompts/feature-steps.prompt.md").read_text()
+    assert "jira2pr next <TICKET-KEY> --workflow feature" in steps
+    assert "jira2pr record <TICKET-KEY>" in steps
+
+
+def test_worker_agents_inline_schema_and_can_run_validator(tmp_path):
+    out = _assemble(tmp_path)
+    reviewer = (out / ".github/agents/reviewer.agent.md").read_text()
+    assert "## Output Schema" in reviewer
+    assert "review-verdict" in reviewer
+    assert "execute" in reviewer.split("tools: [", 1)[1].split("]", 1)[0]
+    supervisor = (out / ".github/agents/supervisor.agent.md").read_text()
+    assert '"outcome"' in supervisor
+    assert "edit" not in supervisor.split("tools: [", 1)[1].split("]", 1)[0]
+    assert (out / ".jira2pr/config/execution.yaml").exists()
 
 
 def test_resume_and_status_prompts_generated(tmp_path):

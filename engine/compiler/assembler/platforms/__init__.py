@@ -20,9 +20,11 @@ UNSUPPORTED_PLATFORMS = {"opencode"}
 
 
 def _get_platforms() -> dict[str, type[PlatformAssembler]]:
+    from assembler.platforms.claude import ClaudeAssembler
     from assembler.platforms.copilot import CopilotAssembler
     from assembler.platforms.runtime import RuntimeAssembler
     return {
+        "claude": ClaudeAssembler,
         "copilot": CopilotAssembler,
         "runtime": RuntimeAssembler,
     }
