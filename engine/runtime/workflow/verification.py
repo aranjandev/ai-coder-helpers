@@ -9,8 +9,11 @@ The same checks run in every execution mode:
 Checks:
 
 1. **Scope.** Files changed since the implementation baseline must be plan
-   ``file_path`` targets. Files that were already dirty when implementation
-   started, and anything under ``.jira2pr/``, are ignored.
+   ``file_path`` targets or recorded deviations (see ``deviations.py``).
+   Files that were already dirty when implementation started, and anything
+   under ``.jira2pr/``, are ignored. With scope settings, new changes the
+   deviation policy would keep are reported as ``unplanned`` instead of
+   failing.
 2. **Untouched tasks.** Every plan task must have changed its file relative
    to the baseline: ``create`` targets exist, ``delete`` targets are gone,
    and ``modify`` targets differ.
@@ -31,11 +34,18 @@ from pathlib import Path
 
 import yaml
 
+from runtime.drivers.config import ScopeSettings
 from runtime.logging_config import get_logger
+from runtime.workflow.deviations import (
+    active_deviations,
+    authorized_files,
+    classify,
+    unplanned_count,
+    write_unplanned_report,
+)
 from runtime.workflow.evidence import (
     ImplementationEvidence,
     collect_implementation_evidence,
-    planned_changed_files,
 )
 from runtime.workflow.loader import RuntimeProject
 from runtime.workflow.task_scope import changed_paths
@@ -58,6 +68,10 @@ class VerificationReport:
     out_of_scope: list[str] = field(default_factory=list)
     untouched_tasks: list[str] = field(default_factory=list)
     evidence: ImplementationEvidence | None = None
+    # Why each out_of_scope file cannot be kept, when a scope policy was applied.
+    out_of_scope_reasons: dict[str, str] = field(default_factory=dict)
+    # New out-of-scope changes the scope policy keeps: path -> {"kind": ...}.
+    unplanned: dict[str, dict] = field(default_factory=dict)
 
     @property
     def scope_passed(self) -> bool:
@@ -74,7 +88,12 @@ class VerificationReport:
         if self.out_of_scope:
             reasons.append(
                 "Files outside plan.yaml were changed: "
-                + ", ".join(self.out_of_scope)
+                + ", ".join(
+                    f"{path} ({self.out_of_scope_reasons[path]})"
+                    if path in self.out_of_scope_reasons
+                    else path
+                    for path in self.out_of_scope
+                )
             )
         if self.untouched_tasks:
             reasons.append(
@@ -92,6 +111,7 @@ class VerificationReport:
         data: dict = {
             "passed": self.passed,
             "out_of_scope": self.out_of_scope,
+            "unplanned": sorted(self.unplanned),
             "untouched_tasks": self.untouched_tasks,
             "reasons": self.reasons(),
         }
@@ -155,14 +175,23 @@ def check_scope(
     context_dir: Path,
     repo_root: Path,
     plan_path: Path,
+    settings: ScopeSettings | None = None,
 ) -> VerificationReport:
-    """Run the scope and untouched-task checks (no commands)."""
+    """Run the scope and untouched-task checks (no commands).
+
+    Without ``settings`` every change outside the plan and the recorded
+    deviations is out of scope. With ``settings`` the deviation policy is
+    applied: changes it would keep are returned in ``unplanned`` (not
+    recorded), and only the rest are out of scope.
+    """
 
     repo_root = repo_root.resolve()
     entries = load_plan_entries(plan_path)
     baseline = _read_baseline(context_dir)
+    active = active_deviations(context_dir, repo_root)
 
-    allowed = {entry.file_path for entry in entries}
+    plan_files = {entry.file_path for entry in entries}
+    allowed = plan_files | set(active)
     ignored = set(baseline.get("dirty", [])) if baseline else set()
 
     out_of_scope = sorted(
@@ -173,6 +202,20 @@ def check_scope(
         and not rel.startswith(IGNORED_PREFIXES)
     )
 
+    reasons: dict[str, str] = {}
+    unplanned: dict[str, dict] = {}
+    if settings is not None and out_of_scope:
+        decision = classify(
+            out_of_scope,
+            repo_root=repo_root,
+            manifests=allowed,
+            settings=settings,
+            unplanned_in_use=unplanned_count(active),
+        )
+        out_of_scope = sorted(decision.rejected)
+        reasons = decision.rejected
+        unplanned = decision.kept
+
     before = baseline.get("files", {}) if baseline else None
     untouched = [
         entry.id
@@ -180,7 +223,12 @@ def check_scope(
         if not _task_touched(entry, repo_root, before)
     ]
 
-    return VerificationReport(out_of_scope=out_of_scope, untouched_tasks=untouched)
+    return VerificationReport(
+        out_of_scope=out_of_scope,
+        untouched_tasks=untouched,
+        out_of_scope_reasons=reasons,
+        unplanned=unplanned,
+    )
 
 
 def verify_implementation(
@@ -188,29 +236,45 @@ def verify_implementation(
     ticket_key: str,
     *,
     run_commands: bool = True,
+    scope_settings: ScopeSettings | None = None,
 ) -> VerificationReport:
-    """Run every deterministic implementation check for a ticket."""
+    """Run every deterministic implementation check for a ticket.
+
+    ``scope_settings`` applies the deviation policy to new out-of-scope
+    changes (the coder's self-check). Workflow verification leaves it unset:
+    by then every kept change has been recorded.
+    """
 
     repo_root = project.core_dir.parent.resolve()
     plan_path = project.artifacts_dir(ticket_key) / "plan.yaml"
+    context_dir = project.context_dir(ticket_key)
 
     if not plan_path.is_file():
         raise FileNotFoundError(f"plan.yaml not found: {plan_path}")
 
     report = check_scope(
-        context_dir=project.context_dir(ticket_key),
+        context_dir=context_dir,
         repo_root=repo_root,
         plan_path=plan_path,
+        settings=scope_settings,
     )
 
     if run_commands:
         verification = project.verification_config()
+        write_unplanned_report(
+            context_dir=context_dir,
+            repo_root=repo_root,
+            settings=project.execution.scope,
+        )
         report.evidence = collect_implementation_evidence(
             project=project,
             ticket_key=ticket_key,
-            changed_files=planned_changed_files(
+            # Lockfile diffs are large and generated, so they stay out of the evidence.
+            changed_files=authorized_files(
                 plan_path=plan_path,
+                context_dir=context_dir,
                 repo_root=repo_root,
+                include_lockfiles=False,
             ),
             test_command=verification.get("test_command", ""),
             lint_command=verification.get("lint_command", ""),

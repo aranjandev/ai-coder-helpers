@@ -52,9 +52,20 @@ is already done stays as it is.
 
 ## Scope
 
-Edit only the plan's `file_path` targets. Changes to any other file are
-reverted automatically and fail the attempt. If the work truly needs another
-file, do not edit it; name the file and the reason in your reply.
+Edit the plan's `file_path` targets. Avoid changing any other file. Some
+side effects are tolerated and kept for review:
+
+- a lockfile regenerated for a manifest the plan changes (for example
+  `uv.lock` after editing `pyproject.toml`);
+- a small number of other files (`scope.max_unplanned_files` in
+  `execution.yaml`, 3 by default, for the whole ticket). The reviewer checks
+  each one and may ask you to revert it.
+
+Deleting files, editing protected paths (CI config, secrets, `.jira2pr/`),
+or going over that limit is reverted automatically and fails the attempt.
+If the work truly needs another file, name the file and the reason in your
+reply. After an out-of-scope failure, the planned work you already did is
+kept: do not repeat the edit or command that changed the reverted file.
 
 ## Constraints
 
@@ -74,6 +85,7 @@ Before reporting completion:
 - Run the project's test and lint commands, when you are allowed to, and fix
   failures in your files.
 - Run `jira2pr verify-implementation` when you are allowed to. It confirms
-  that every plan task changed its file and nothing outside the plan changed.
+  that every plan task changed its file, lists kept changes outside the plan
+  as `unplanned`, and fails on changes that would be reverted.
 - Ensure tests required by the plan have been implemented.
 - Reply with a short summary listing the task IDs you completed.

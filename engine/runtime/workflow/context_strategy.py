@@ -31,9 +31,9 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from compiler.assembler.model import AgentSpec, StateSpec
-
     from runtime.workflow.loader import RuntimeProject
 
+from runtime.workflow.deviations import REPORT_FILENAME as UNPLANNED_REPORT_FILENAME
 from runtime.workflow.evidence import (
     load_implementation_evidence,
 )
@@ -213,18 +213,24 @@ def _runtime_evidence_files(
     """Return runtime evidence required by the current worker.
 
     Implementation evidence is produced during the implement state and reused
-    by downstream review workers. It is not regenerated during review.
+    by downstream review workers. It is not regenerated during review. The
+    unplanned-changes report also goes to the PR author.
     """
 
-    if state.worker != "reviewer":
+    if state.worker not in ("reviewer", "pr-author"):
         return []
+
+    report = project.context_dir(ticket_key) / UNPLANNED_REPORT_FILENAME
+
+    if state.worker == "pr-author":
+        return [report] if report.is_file() else []
 
     evidence = load_implementation_evidence(
         project=project,
         ticket_key=ticket_key,
     )
 
-    return evidence.files()
+    return [*evidence.files(), *([report] if report.is_file() else [])]
 
 def _repository_context_files(
     *,

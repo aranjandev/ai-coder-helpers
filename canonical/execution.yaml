@@ -54,3 +54,12 @@ verification:
   test_command: make test
   lint_command: make lint
   lint_fix_command: uv run ruff check --fix
+
+# Changes the coder makes outside plan.yaml. Kept files are recorded in
+# .jira2pr/context/<KEY>/deviations.json, reviewed, and committed with the
+# planned files. Deletions, protected paths (CI config, secrets, .jira2pr/)
+# and anything over the limit are reverted and fail the attempt.
+scope:
+  max_unplanned_files: 3   # per ticket; 0 keeps only lockfiles
+  allow_lockfiles: true    # e.g. uv.lock when pyproject.toml is a plan target
+  blocked_paths: []        # extra globs that are never kept, e.g. ["migrations/*"]

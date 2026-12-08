@@ -5,6 +5,8 @@ from __future__ import annotations
 import subprocess
 from pathlib import Path
 
+from runtime.drivers.config import ScopeSettings
+from runtime.workflow.deviations import record_deviations
 from runtime.workflow.verification import check_scope, ensure_baseline
 
 PLAN = """\
@@ -85,3 +87,26 @@ def test_baseline_is_written_once(tmp_path):
     (root / "src/app.py").write_text("x = 3\n", encoding="utf-8")
     ensure_baseline(context_dir=context, repo_root=root, plan_path=plan)
     assert baseline.read_text() == before
+
+
+def test_scope_policy_reports_keepable_changes_as_unplanned(tmp_path):
+    root, plan, context = _repo(tmp_path)
+    (root / "src/app.py").write_text("x = 2\n", encoding="utf-8")
+    (root / "src/helper.py").write_text("h = 1\n", encoding="utf-8")
+    (root / "README.md").unlink()
+
+    strict = check_scope(context_dir=context, repo_root=root, plan_path=plan)
+    assert strict.out_of_scope == ["README.md", "src/helper.py"]
+
+    report = check_scope(
+        context_dir=context, repo_root=root, plan_path=plan, settings=ScopeSettings()
+    )
+    assert report.unplanned == {"src/helper.py": {"kind": "unplanned"}}
+    assert report.out_of_scope == ["README.md"]
+    assert "README.md (deletes a file)" in report.reasons()[0]
+
+    # Once recorded, the kept file is in scope even without the policy.
+    record_deviations(context_dir=context, kept=report.unplanned, state_name="implement")
+    assert check_scope(context_dir=context, repo_root=root, plan_path=plan).out_of_scope == [
+        "README.md"
+    ]

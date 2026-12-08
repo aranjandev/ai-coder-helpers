@@ -2,8 +2,8 @@
 
 A coder invocation is given one editable file (or, for fix passes, the plan's
 files). Backends can still edit other files. This module records the working
-tree before the invocation and, afterwards, reverts every change outside the
-allowed set, so a rejected attempt leaves nothing behind.
+tree before the invocation and, afterwards, finds and reverts changes outside
+the allowed set. ``deviations.py`` decides which of those changes may be kept.
 """
 
 from __future__ import annotations
@@ -34,13 +34,8 @@ def capture_scope(repo_root: Path) -> ScopeSnapshot:
     return ScopeSnapshot(repo_root=root, contents=contents)
 
 
-def revert_out_of_scope(snapshot: ScopeSnapshot, allowed: set[Path]) -> list[str]:
-    """Restore every file outside ``allowed`` to its pre-invocation state.
-
-    Returns the repo-relative paths that were reverted. Files that were already
-    dirty at capture time are restored to their captured bytes. Files that were
-    clean are restored from git HEAD, or removed when git does not track them.
-    """
+def find_out_of_scope(snapshot: ScopeSnapshot, allowed: set[Path]) -> list[str]:
+    """Return repo-relative paths outside ``allowed`` that changed since capture."""
     root = snapshot.repo_root
     allowed_rel = {_relative(root, path) for path in allowed}
 
@@ -51,23 +46,41 @@ def revert_out_of_scope(snapshot: ScopeSnapshot, allowed: set[Path]) -> list[str
         if not rel.startswith(RUNTIME_DATA_PREFIXES)
     }
 
-    reverted: list[str] = []
+    changed: list[str] = []
     for rel in sorted(candidates):
-        path = root / rel
-
         if rel in snapshot.contents:
-            before = snapshot.contents[rel]
-            if _read(path) == before:
+            if _read(root / rel) == snapshot.contents[rel]:
                 continue
-            _restore_bytes(path, before)
-        else:
-            if rel not in current:
-                continue
-            _restore_from_head(root, rel, path)
+        elif rel not in current:
+            continue
+        changed.append(rel)
+    return changed
 
-        reverted.append(rel)
+
+def revert_paths(snapshot: ScopeSnapshot, paths: list[str]) -> None:
+    """Restore each repo-relative path to its pre-invocation state.
+
+    Files that were already dirty at capture time are restored to their
+    captured bytes. Files that were clean are restored from git HEAD, or
+    removed when git does not track them.
+    """
+    root = snapshot.repo_root
+    for rel in paths:
+        path = root / rel
+        if rel in snapshot.contents:
+            _restore_bytes(path, snapshot.contents[rel])
+        else:
+            _restore_from_head(root, rel, path)
         logger.warning("Reverted out-of-scope change: %s", rel)
 
+
+def revert_out_of_scope(snapshot: ScopeSnapshot, allowed: set[Path]) -> list[str]:
+    """Restore every file outside ``allowed`` to its pre-invocation state.
+
+    Returns the repo-relative paths that were reverted.
+    """
+    reverted = find_out_of_scope(snapshot, allowed)
+    revert_paths(snapshot, reverted)
     return reverted
 
 

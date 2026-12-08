@@ -555,6 +555,7 @@ def cmd_verify_implementation(
             project,
             ticket,
             run_commands=not args.scope_only,
+            scope_settings=project.execution.scope,
         )
         _print_json({"ticket": ticket, **report.to_dict()})
         return 0 if report.passed else 1

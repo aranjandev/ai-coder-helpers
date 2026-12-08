@@ -25,7 +25,7 @@ from runtime.drivers.base import (
     AgentInvocationError,
     Driver,
 )
-from runtime.drivers.config import ExecutionConfig
+from runtime.drivers.config import ExecutionConfig, ScopeSettings
 from runtime.logging_config import get_logger
 
 logger = get_logger("backends.driver")
@@ -272,7 +272,7 @@ class DriverBackend(AgentBackend):
             "Before finishing, run these commands and fix failures in your files:\n"
             + "\n".join(f"- `{command}`" for command in (*commands, verify))
             + f"\n\n`{verify}` also confirms that every plan task changed its file and "
-            "that no file outside the plan changed."
+            "reports changes outside the plan."
         )
 
         message = "\n\n".join(
@@ -285,8 +285,8 @@ class DriverBackend(AgentBackend):
                 (
                     "You may create, edit or delete ONLY these repository files:\n"
                     f"{edit_list}\n\n"
-                    "Changes to any other file are reverted automatically and fail the attempt. "
-                    "If the work truly needs another file, do not edit it; name it in your reply."
+                    f"{_scope_rules(self._execution.scope)} "
+                    "If the work truly needs another file, name it and the reason in your reply."
                 ),
                 run_section,
                 "Do not run git commit, git push, or create pull requests.",
@@ -421,6 +421,24 @@ def _relative(path: Path, repo_root: Path) -> str:
         return path.resolve().relative_to(repo_root.resolve()).as_posix()
     except ValueError:
         return str(path)
+
+
+def _scope_rules(scope: ScopeSettings) -> str:
+    """Describe what happens to changes outside the editable files."""
+
+    kept = []
+    if scope.allow_lockfiles:
+        kept.append("a lockfile regenerated for a manifest you edit (e.g. uv.lock for pyproject.toml)")
+    if scope.max_unplanned_files:
+        kept.append(f"up to {scope.max_unplanned_files} other file(s) in total, which the reviewer checks")
+    if not kept:
+        return "Changes to any other file are reverted automatically and fail the attempt."
+    return (
+        "Avoid changing other files. jira2pr keeps "
+        + " and ".join(kept)
+        + ". Deleting files, editing protected paths (CI config, secrets, .jira2pr/), "
+        "or going over that limit is reverted automatically and fails the attempt."
+    )
 
 
 def _check_required(data: dict, schema: dict) -> dict:

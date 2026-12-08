@@ -36,6 +36,7 @@ from runtime.workflow.action_executor import (
     ActionExecutionError,
     execute_actions,
 )
+from runtime.workflow.deviations import active_deviations, record_deviations
 from runtime.workflow.evidence import ImplementationEvidence
 from runtime.workflow.feedback import (
     FINDING_ADDRESSED,
@@ -74,6 +75,7 @@ from runtime.workflow.verification import (
 from runtime.workflow.worker_invoker import (
     finalize_artifact,
     invoke_worker,
+    previous_work_is_complete,
 )
 
 logger = get_logger("workflow.executor")
@@ -300,10 +302,17 @@ class WorkflowExecutor:
         )
 
         try:
+            # Kept unplanned files may be named too, so the reviewer can reject them.
             decision = load_review_decision(
                 review_path,
                 allowed_files=planned_file_paths(
                     self._project.artifacts_dir(ticket_key) / "plan.yaml"
+                )
+                | frozenset(
+                    active_deviations(
+                        self._project.context_dir(ticket_key),
+                        self._project.core_dir.parent,
+                    )
                 ),
             )
         except ReviewDecisionError as exc:
@@ -1115,19 +1124,26 @@ class WorkflowExecutor:
             )
 
         context_dir = self._project.context_dir(ticket_key)
+        plan_path = self._project.artifacts_dir(ticket_key) / "plan.yaml"
         report = check_scope(
             context_dir=context_dir,
             repo_root=repo_root,
-            plan_path=self._project.artifacts_dir(ticket_key) / "plan.yaml",
+            plan_path=plan_path,
+            settings=self._project.execution.scope,
         )
+        record_deviations(context_dir=context_dir, kept=report.unplanned, state_name=current.name)
 
         if report.out_of_scope:
             raise WorkerOutputError(
                 source="out-of-scope-edit",
                 reason=(
-                    "The coder may edit only plan.yaml file_path targets. It also changed "
-                    + ", ".join(report.out_of_scope)
-                    + ". Revert those changes."
+                    "The coder may edit only plan.yaml file_path targets, plus a few unplanned "
+                    "files within the scope limits. Revert these changes: "
+                    + "; ".join(
+                        f"{path} ({report.out_of_scope_reasons.get(path, 'not allowed')})"
+                        for path in report.out_of_scope
+                    )
+                    + "."
                 ),
             )
 
@@ -1141,7 +1157,16 @@ class WorkflowExecutor:
             )
 
         before = pending.get("before") or {}
-        if before and all(file_digest(Path(path)) == digest for path, digest in before.items()):
+        if (
+            before
+            and all(file_digest(Path(path)) == digest for path, digest in before.items())
+            and not previous_work_is_complete(
+                context_dir=context_dir,
+                state_name=current.name,
+                repo_root=repo_root,
+                plan_path=plan_path,
+            )
+        ):
             raise WorkerOutputError(
                 source="empty-diff",
                 reason="The coder made no changes to the plan-authorized files in this attempt.",

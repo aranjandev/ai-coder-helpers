@@ -13,6 +13,7 @@ from assembler.registry import CanonicalRegistry
 from assembler.writer import FileWriter
 from runtime.backends.mock import DEFAULT_PLAN, MockBackend
 from runtime.drivers.base import AgentInvocationError
+from runtime.workflow.deviations import ScopeDecision
 from runtime.workflow.executor import (
     WorkflowExecutor,
     effective_iteration_cap,
@@ -534,12 +535,43 @@ class OutOfScopeBackend(MockBackend):
 
 
 def test_plan_mode_reverts_out_of_scope_edits(project, fake_subprocess):
-    with patch("runtime.workflow.worker_invoker.revert_out_of_scope", return_value=["stray.txt"]) as revert:
+    rejected = ScopeDecision(rejected={"stray.txt": "protected path"})
+    with patch("runtime.workflow.worker_invoker.settle_scope", return_value=rejected) as settle:
         state = WorkflowExecutor(project, OutOfScopeBackend()).start("feature", "PROJ-22")
-    assert revert.called
+    assert settle.called
     implement = [h for h in state.history if h["state"] == "implement"]
     assert implement[0]["outcome"] == "failure"
-    assert "stray.txt" in implement[0]["notes"]
+    assert "stray.txt (protected path)" in implement[0]["notes"]
+
+
+class EditsOnceBackend(MockBackend):
+    """Implements the plan on the first pass; later passes find nothing to do."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.passes = 0
+
+    def edit_repository(self, **kwargs):
+        self.passes += 1
+        if self.passes == 1:
+            return super().edit_repository(**kwargs)
+        self.calls.append({"op": "edit_repository", "files": [str(p) for p in kwargs["edit_files"]]})
+
+
+def test_retry_after_out_of_scope_failure_keeps_the_finished_work(project, fake_subprocess):
+    # Attempt 1 finishes the plan but also changes a file that gets reverted. The
+    # planned edits stay, so attempt 2 has nothing to change and must not fail.
+    decisions = iter([ScopeDecision(rejected={"stray.txt": "protected path"})])
+    with patch(
+        "runtime.workflow.worker_invoker.settle_scope",
+        side_effect=lambda *args, **kwargs: next(decisions, ScopeDecision()),
+    ):
+        state = WorkflowExecutor(project, EditsOnceBackend()).start("feature", "PROJ-23")
+
+    assert state.status == "completed"
+    assert state.retry_counts == {"implement": 1}
+    implement = [h["outcome"] for h in state.history if h["state"] == "implement"]
+    assert implement == ["failure", "success"]
 
 
 # ----------------------------------------------------------------------

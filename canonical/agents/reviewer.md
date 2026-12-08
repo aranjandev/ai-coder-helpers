@@ -15,6 +15,8 @@ Evaluate the implementation using the supplied evidence:
 - `implementation-diff.patch` contains the actual repository changes.
 - `test-results.txt` records the tests executed and their result.
 - `lint-results.txt` records the lint checks and their result.
+- `unplanned-changes.md` lists files changed outside `plan.yaml` that jira2pr
+  kept (lockfiles and a few other files), with their diffs.
 - Project instructions define repository conventions.
 
 Treat the implementation evidence as authoritative for this implementation attempt.
@@ -48,7 +50,15 @@ findings:
     instruction: "The specific change the coder must make in that file."
 ```
 
-For `changes_requested`, `findings` is required. Give one entry per file that needs a change. Each `file` must be the exact `file_path` of a task in `plan.yaml`, copied without changes. Each `instruction` must say what to change in that file. Do not name files that the plan does not list.
+For `changes_requested`, `findings` is required. Give one entry per file that needs a change. Each `file` must be the exact `file_path` of a task in `plan.yaml`, or a file listed in `unplanned-changes.md`, copied without changes. Each `instruction` must say what to change in that file. Do not name any other file.
+
+## Unplanned Changes
+
+Check every file in `unplanned-changes.md`. These changes are committed with the plan unless you reject them.
+
+- Accept a lockfile when its manifest changed as planned, and accept a small supporting change that the plan clearly needed.
+- Reject a change that is unrelated, risky, or goes beyond the requirements: add a finding for that file that tells the coder to revert it (or what to fix).
+- Name accepted unplanned files in the Summary so the PR author can list them.
 
 or:
 

@@ -356,6 +356,11 @@ verification:
   test_command: make test
   lint_command: make lint
   lint_fix_command: uv run ruff check --fix   # optional; the plan's files are appended; empty disables
+
+scope:
+  max_unplanned_files: 3   # files outside plan.yaml the coder may keep, per ticket
+  allow_lockfiles: true    # lockfiles next to (or above) a planned manifest; not counted
+  blocked_paths: []        # extra globs that are never kept
 ```
 
 Roles can be mixed across drivers, models, and endpoints with `endpoints` and `roles`:
@@ -952,22 +957,40 @@ commands:   test_command, lint_command, jira2pr verify-implementation
 
 Afterwards the executor:
 
-1. reverts every change outside the plan files and fails with `out-of-scope-edit` if there were any;
+1. applies the deviation policy (`deviations.py`) to changes outside the plan files: kept files are recorded, the rest
+   are reverted and fail the attempt with `out-of-scope-edit` (see **Unplanned changes** below);
 2. runs `check_scope()` and fails with `untouched-tasks` if any task did not change its file relative to the baseline
    (`create` target exists, `delete` target is gone, `modify` target differs);
-3. fails with `empty-diff` if no plan file changed in this attempt.
+3. fails with `empty-diff` if no plan file changed in this attempt, unless the previous attempt failed with
+   `out-of-scope-edit`, `llm-error` or `empty-diff`, every task has already changed its file, and no review finding is
+   open. Then the earlier work stands, and the attempt succeeds.
 
 **`task`.** `_invoke_repository_worker()` runs the coder once per plan task, for models that edit one file reliably. Each
 call gets a small `coder-task-<id>.yaml` context file, the files of the task's dependencies as read-only context, and
-exactly one editable file. After each task, out-of-scope changes are reverted (`out-of-scope-edit`) and the task's file
-must have changed (`empty-diff`). These task-level failures, and a driver failure inside a task (`llm-error`), carry
+exactly one editable file. After each task, the deviation policy runs (another task's file is never kept) and the
+task's file must have changed (`empty-diff`, with the same exception for earlier kept work). These task-level failures, and a driver failure inside a task (`llm-error`), carry
 `resume_from: <task>`: the retry resumes at that task, and earlier tasks keep their edits. When re-entered with review
 findings, only tasks whose `file_path` has an open finding run, with the finding instructions in their context.
 
-Both checks verify that the coder changed the planned files and nothing else. They do not verify that it did what the
-plan asked. `run-tests` catches gaps the tests exercise, and `review` judges the combined change using
-`implementation-diff.patch`. The commit manifest (`git.py commit` aborts on files outside `plan.yaml`) is the last
-check on scope.
+Both checks verify that the coder changed the planned files and only tolerated extras. They do not verify that it did
+what the plan asked. `run-tests` catches gaps the tests exercise, and `review` judges the combined change using
+`implementation-diff.patch` and `unplanned-changes.md`. The commit manifest (plan files plus kept deviations) is the
+last check on scope.
+
+**Unplanned changes.** A change outside the files an invocation may edit is classified:
+
+1. deletions and protected paths (`.jira2pr/`, CI config such as `.github/workflows/`, `.env*` except templates,
+   key files, and `scope.blocked_paths`) are rejected;
+2. a lockfile in the directory of a planned manifest, or above it (`uv.lock` for `pyproject.toml`, `package-lock.json`
+   for `package.json`, `Cargo.lock`, `go.sum`, ...), is kept and not counted;
+3. other files are kept while the ticket's unplanned files stay within `scope.max_unplanned_files`; otherwise every new
+   unplanned file of the attempt is rejected.
+
+Rejected files are reverted and fail the attempt. Kept files are recorded in `deviations.json`, become editable in later
+attempts, and are committed with the plan. `run-tests` writes `unplanned-changes.md` (their diffs; lockfile diffs are
+omitted) for the reviewer, who may reject any of them with a finding naming that file, and for the PR author, who lists
+them in the PR. A deviation the coder later reverts drops out of the count and the commit. In the step protocol,
+`jira2pr record` applies the same policy but does not revert: rejected files must be reverted by the agent.
 
 **Fix pass (both strategies).** When `implement` is re-entered with `verification` feedback (failing scope, tests, or
 lint from `run-tests`), the coder runs one `fix_repository()` call over all plan files, with `test-results.txt` and
@@ -1380,14 +1403,16 @@ context/<TICKET>/jira-read context, git-status context
 context/<TICKET>/repository-map.txt          # git ls-files file inventory (planner)
 context/<TICKET>/implement-baseline.json     # dirty files + plan-target digests at the first implement visit
 context/<TICKET>/coder-task-<id>.yaml        # task mode only: per-task context
-context/<TICKET>/implementation-diff.patch   # evidence: diff of plan-authorized files only
+context/<TICKET>/deviations.json            # unplanned files kept for review (lockfiles, extras)
+context/<TICKET>/unplanned-changes.md        # evidence: kept unplanned files and their diffs
+context/<TICKET>/implementation-diff.patch   # evidence: diff of plan files and kept extras (no lockfiles)
 context/<TICKET>/test-results.txt            # evidence: includes `exit_code:`
 context/<TICKET>/lint-results.txt
 context/<TICKET>/supervisor-<state>-decision.json
 context/<TICKET>/<state>-feedback.json       # WorkerFeedback, addressed to the state that acts on it
                                              # (e.g. implement-feedback.json after a failed run-tests)
 context/<TICKET>/<state>-findings.json       # open review findings; archive/<state>-findings-<n>.json per cycle
-context/<TICKET>/commit-files.txt            # commit manifest: files `git.commit` may stage (from plan.yaml)
+context/<TICKET>/commit-files.txt            # commit manifest: plan files plus kept deviations
 logs/jira2pr.log                             # all levels; console shows INFO (DEBUG with --debug)
 logs/agents/<timestamp>-<role>-<driver>.log  # driver transcript: argv, exit, duration, message, stdout, stderr
 ```

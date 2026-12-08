@@ -52,6 +52,11 @@ from runtime.logging_config import get_logger
 from runtime.workflow.context_strategy import (
     ContextStrategy,
 )
+from runtime.workflow.deviations import (
+    ScopeDecision,
+    active_deviations,
+    settle_scope,
+)
 from runtime.workflow.feedback import (
     FINDING_ADDRESSED,
     OPEN_FINDING_STATUSES,
@@ -647,8 +652,9 @@ def _invoke_fix_pass(
     afterwards and owns the attempt budget.
     """
     verification = project.verification_config()
+    context_dir = project.context_dir(ticket_key=ticket_key)
 
-    edit_files = _plan_targets(tasks, repo_root)
+    edit_files = _edit_scope(tasks, repo_root, context_dir)
 
     logger.info(
         "Worker '%s' running feedback fix over %d file(s)",
@@ -656,7 +662,6 @@ def _invoke_fix_pass(
         len(edit_files),
     )
 
-    context_dir = project.context_dir(ticket_key=ticket_key)
     evidence_files = [
         context_dir / name
         for name in ("test-results.txt", "lint-results.txt")
@@ -680,13 +685,20 @@ def _invoke_fix_pass(
         revert_out_of_scope(scope, allowed=set(edit_files))
         raise
 
-    out_of_scope = revert_out_of_scope(scope, allowed=set(edit_files))
-    if out_of_scope:
+    decision = _settle(
+        project=project,
+        scope=scope,
+        allowed=set(edit_files),
+        tasks=tasks,
+        context_dir=context_dir,
+        state_name=state_name,
+    )
+    if decision.rejected:
         raise WorkerOutputError(
             source="out-of-scope-edit",
             reason=(
                 "The fix may edit only plan-authorized files. "
-                f"It also changed {', '.join(out_of_scope)}; those changes were reverted."
+                f"These changes were reverted: {decision.rejection_summary()}."
             ),
         )
 
@@ -1023,20 +1035,36 @@ def _invoke_repository_worker(
             )
             raise
 
-        out_of_scope = revert_out_of_scope(scope, allowed={target_path})
-        if out_of_scope:
+        decision = _settle(
+            project=project,
+            scope=scope,
+            allowed={target_path},
+            tasks=tasks,
+            context_dir=context_dir,
+            state_name=state.name,
+            protected=frozenset(
+                other.file_path for other in tasks if other.file_path != task.file_path
+            ),
+        )
+        if decision.rejected:
             raise WorkerOutputError(
                 source="out-of-scope-edit",
                 reason=(
                     f"Task {task.id} may edit only {task.file_path}. "
-                    f"It also changed {', '.join(out_of_scope)}; those changes were reverted."
+                    f"These changes were reverted: {decision.rejection_summary()}."
                 ),
                 resume_from=task.id,
             )
 
         # A task that names a file must change that file. Checking here stops
         # the attempt at the first no-op task instead of after the whole plan.
-        if _snapshot_files([target_path]) == before_task:
+        if _snapshot_files([target_path]) == before_task and not previous_work_is_complete(
+            context_dir=context_dir,
+            state_name=state.name,
+            repo_root=repo_root,
+            plan_path=project.artifacts_dir(ticket_key) / "plan.yaml",
+            task_id=task.id,
+        ):
             raise WorkerOutputError(
                 source="empty-diff",
                 reason=(
@@ -1059,6 +1087,17 @@ def _invoke_repository_worker(
             "Repository task %s completed successfully",
             task.id,
         )
+
+    _invoke_unplanned_findings(
+        project=project,
+        state=state,
+        worker_slug=worker_slug,
+        tasks=tasks,
+        context_dir=context_dir,
+        read_files=read_files,
+        repo_root=repo_root,
+        backend=backend,
+    )
 
     logger.info(
         "Worker '%s' completed all %d repository task(s)",
@@ -1263,6 +1302,17 @@ def _invoke_coder_attempt(
                 reason=f"{prior_feedback.get('reason', '')} The repair made no changes.".strip(),
                 details=list(prior_feedback.get("details", [])),
             )
+        if previous_work_is_complete(
+            context_dir=context_dir,
+            state_name=state.name,
+            repo_root=repo_root,
+            plan_path=plan_path,
+        ):
+            logger.info(
+                "No changes in this attempt, but the previous attempt's work is complete; "
+                "accepting it"
+            )
+            return result
         raise WorkerOutputError(
             source="empty-diff",
             reason=(
@@ -1286,6 +1336,174 @@ def _plan_targets(tasks: Sequence[RepositoryTask], repo_root: Path) -> list[Path
         if target not in targets:
             targets.append(target)
     return targets
+
+
+def _edit_scope(
+    tasks: Sequence[RepositoryTask],
+    repo_root: Path,
+    context_dir: Path,
+) -> list[Path]:
+    """Return plan targets plus the ticket's kept unplanned files."""
+
+    targets = _plan_targets(tasks, repo_root)
+    root = repo_root.resolve()
+    for rel in sorted(active_deviations(context_dir, root)):
+        path = (root / rel).resolve()
+        if path not in targets:
+            targets.append(path)
+    return targets
+
+
+def _settle(
+    *,
+    project: RuntimeProject,
+    scope,
+    allowed: set[Path],
+    tasks: Sequence[RepositoryTask],
+    context_dir: Path,
+    state_name: str,
+    protected: frozenset[str] = frozenset(),
+) -> ScopeDecision:
+    return settle_scope(
+        scope,
+        allowed=allowed,
+        plan_files={task.file_path for task in tasks},
+        context_dir=context_dir,
+        state_name=state_name,
+        settings=project.execution.scope,
+        protected=protected,
+    )
+
+
+# Failures after which the planned edits on disk may already be complete.
+_KEPT_WORK_SOURCES = frozenset({"out-of-scope-edit", "llm-error", "empty-diff"})
+
+
+def previous_work_is_complete(
+    *,
+    context_dir: Path,
+    state_name: str,
+    repo_root: Path,
+    plan_path: Path,
+    task_id: str | None = None,
+) -> bool:
+    """True when a retry that changed nothing still has nothing left to do.
+
+    After an out-of-scope, backend, or no-change failure, the planned edits
+    of earlier attempts stay on disk. If every task (or ``task_id``) has
+    already changed its file since the baseline and no review finding is
+    open, a retry that changes nothing has not failed.
+    """
+
+    feedback = _read_feedback(context_dir, state_name)
+    if not feedback or feedback.get("source") not in _KEPT_WORK_SOURCES:
+        return False
+    if task_id is not None and feedback.get("resume_from") not in (None, task_id):
+        return False
+    if open_findings(read_findings(context_dir, state_name)):
+        return False
+
+    untouched = check_scope(
+        context_dir=context_dir,
+        repo_root=repo_root,
+        plan_path=plan_path,
+    ).untouched_tasks
+    return task_id not in untouched if task_id is not None else not untouched
+
+
+def _invoke_unplanned_findings(
+    *,
+    project: RuntimeProject,
+    state: StateSpec,
+    worker_slug: str,
+    tasks: Sequence[RepositoryTask],
+    context_dir: Path,
+    read_files: list[Path],
+    repo_root: Path,
+    backend: AgentBackend,
+) -> None:
+    """Task mode: address review findings on kept unplanned files.
+
+    Such files have no plan task, so the per-task loop never edits them.
+    """
+
+    task_files = {task.file_path for task in tasks}
+    extra = [
+        item
+        for item in open_findings(read_findings(context_dir, state.name))
+        if item["file"] not in task_files
+    ]
+    if not extra:
+        return
+
+    root = repo_root.resolve()
+    edit_files = sorted({(root / item["file"]).resolve() for item in extra})
+
+    logger.info(
+        "Worker '%s' addressing %d finding(s) on unplanned files",
+        worker_slug,
+        len(extra),
+    )
+
+    scope = capture_scope(repo_root)
+    before = _snapshot_files(edit_files)
+
+    try:
+        backend.edit_repository(
+            role=worker_slug,
+            instructions=project.agent_path(worker_slug),
+            read_files=read_files,
+            edit_files=edit_files,
+            repo_root=repo_root,
+            brief=(
+                "The reviewer requested changes to files outside plan.yaml. Address each "
+                "finding; revert the file if the finding asks for it:\n"
+                + "\n".join(f"- {item['file']}: {item['instruction']}" for item in extra)
+            ),
+        )
+    except AgentInvocationError as exc:
+        revert_out_of_scope(scope, allowed=set(edit_files))
+        raise WorkerOutputError(
+            source="llm-error",
+            reason=f"Fixing findings on unplanned files failed: {exc}",
+        ) from exc
+    except Exception:
+        revert_out_of_scope(scope, allowed=set(edit_files))
+        raise
+
+    decision = _settle(
+        project=project,
+        scope=scope,
+        allowed=set(edit_files),
+        tasks=tasks,
+        context_dir=context_dir,
+        state_name=state.name,
+        protected=frozenset(task_files),
+    )
+    if decision.rejected:
+        raise WorkerOutputError(
+            source="out-of-scope-edit",
+            reason=f"These changes were reverted: {decision.rejection_summary()}.",
+        )
+
+    if _snapshot_files(edit_files) == before:
+        raise WorkerOutputError(
+            source="empty-diff",
+            reason=(
+                "The coder made no changes for the findings on "
+                + ", ".join(item["file"] for item in extra)
+                + "."
+            ),
+        )
+
+    for item in extra:
+        set_finding_status(
+            context_dir=context_dir,
+            state_name=state.name,
+            file=item["file"],
+            status=FINDING_ADDRESSED,
+            only_from=OPEN_FINDING_STATUSES,
+        )
 
 
 def plan_brief(tasks: Sequence[RepositoryTask], findings: Sequence[dict]) -> str:
@@ -1328,7 +1546,7 @@ def _invoke_plan_pass(
 
     context_dir = project.context_dir(ticket_key=ticket_key)
     findings = open_findings(read_findings(context_dir, state.name))
-    edit_files = _plan_targets(tasks, repo_root)
+    edit_files = _edit_scope(tasks, repo_root, context_dir)
 
     logger.info(
         "Worker '%s' implementing the whole plan: %d task(s), %d file(s)",
@@ -1352,13 +1570,22 @@ def _invoke_plan_pass(
         revert_out_of_scope(scope, allowed=set(edit_files))
         raise
 
-    out_of_scope = revert_out_of_scope(scope, allowed=set(edit_files))
-    if out_of_scope:
+    decision = _settle(
+        project=project,
+        scope=scope,
+        allowed=set(edit_files),
+        tasks=tasks,
+        context_dir=context_dir,
+        state_name=state.name,
+    )
+    if decision.rejected:
         raise WorkerOutputError(
             source="out-of-scope-edit",
             reason=(
-                "The coder may edit only plan.yaml file_path targets. "
-                f"It also changed {', '.join(out_of_scope)}; those changes were reverted."
+                "The coder may edit only plan.yaml file_path targets, plus a few unplanned "
+                f"files within the scope limits. These changes were reverted: "
+                f"{decision.rejection_summary()}. The planned work was kept; do not "
+                "repeat the commands or edits that changed those files."
             ),
         )
 

@@ -19,6 +19,10 @@ Loaded from ``.jira2pr/config/execution.yaml``::
       test_command: make test
       lint_command: make lint
       lint_fix_command: ""
+    scope:
+      max_unplanned_files: 3          # files outside plan.yaml a coder may keep
+      allow_lockfiles: true           # e.g. uv.lock next to a planned pyproject.toml
+      blocked_paths: []               # extra globs that are never kept
 
 A role override may set any of ``driver``, ``model``, ``endpoint``,
 ``max_turns`` and ``timeout_seconds``. When ``model`` is omitted, the
@@ -49,6 +53,32 @@ class RoleSettings:
     extra_args: tuple[str, ...] = ()
 
 
+@dataclass(frozen=True)
+class ScopeSettings:
+    """How far a coder attempt may change files outside plan.yaml."""
+
+    max_unplanned_files: int = 3
+    allow_lockfiles: bool = True
+    blocked_paths: tuple[str, ...] = ()
+
+    @classmethod
+    def from_dict(cls, raw: dict | None) -> ScopeSettings:
+        raw = raw or {}
+        limit = raw.get("max_unplanned_files", 3)
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 0:
+            raise ExecutionConfigError(
+                f"scope.max_unplanned_files must be a non-negative integer, got {limit!r}"
+            )
+        blocked = raw.get("blocked_paths") or []
+        if not isinstance(blocked, list):
+            raise ExecutionConfigError("scope.blocked_paths must be a list of glob patterns")
+        return cls(
+            max_unplanned_files=limit,
+            allow_lockfiles=bool(raw.get("allow_lockfiles", True)),
+            blocked_paths=tuple(str(pattern) for pattern in blocked),
+        )
+
+
 @dataclass
 class ExecutionConfig:
     default_driver: str = "copilot-cli"
@@ -58,6 +88,7 @@ class ExecutionConfig:
     endpoints: dict[str, Endpoint] = field(default_factory=dict)
     roles: dict[str, dict] = field(default_factory=dict)
     verification: dict[str, str] = field(default_factory=dict)
+    scope: ScopeSettings = field(default_factory=ScopeSettings)
 
     @classmethod
     def from_dict(cls, raw: dict | None) -> ExecutionConfig:
@@ -91,6 +122,7 @@ class ExecutionConfig:
                 key: str(value or "")
                 for key, value in (raw.get("verification") or {}).items()
             },
+            scope=ScopeSettings.from_dict(raw.get("scope")),
         )
 
     def with_driver(self, driver: str) -> ExecutionConfig:
@@ -106,6 +138,7 @@ class ExecutionConfig:
                 for role, spec in self.roles.items()
             },
             verification=self.verification,
+            scope=self.scope,
         )
 
     def role(self, role: str) -> RoleSettings:
