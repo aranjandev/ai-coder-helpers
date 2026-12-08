@@ -32,6 +32,7 @@ from runtime.backends.driver_backend import DriverBackend
 from runtime.drivers.base import AgentInvocation
 from runtime.logging_config import get_logger
 from runtime.workflow import transitions
+from runtime.workflow.branch import ensure_ticket_branch
 from runtime.workflow.action_executor import (
     ActionExecutionError,
     execute_actions,
@@ -481,6 +482,15 @@ class WorkflowExecutor:
         workflow = self._project.workflow(state.workflow)
         return state, workflow, workflow.states[state.current_state]
 
+    def _ensure_branch(self, ticket_key: str, workflow: WorkflowSpec) -> None:
+        """Work on the ticket branch before any worker edits files."""
+
+        ensure_ticket_branch(
+            self._project.core_dir.parent,
+            workflow.name,
+            ticket_key,
+        )
+
     def _finish_if_terminal(
         self,
         ticket_key: str,
@@ -854,6 +864,8 @@ class WorkflowExecutor:
         if self._finish_if_terminal(ticket_key, state, current):
             return state, True
 
+        self._ensure_branch(ticket_key, workflow)
+
         if self._escalate_if_capped(ticket_key, state, workflow, current):
             return state, False
 
@@ -937,6 +949,8 @@ class WorkflowExecutor:
 
         if self._finish_if_terminal(ticket_key, state, current):
             return {"action": "done", "ticket": ticket_key, "status": state.status, "state": current.name}
+
+        self._ensure_branch(ticket_key, workflow)
 
         pending = state.metadata.get(PENDING_KEY)
         if not pending or pending.get("state") != current.name:
