@@ -186,9 +186,11 @@ Before starting a workflow, create a structured JIRA ticket. Use this template t
 
 **Deterministic gates first:** every artifact is normalized and validated (`jira2pr validate-artifact`) before the supervisor sees it, and the supervisor judges meaning only. Workers run the same validator on their own output before returning, and every retry receives the previous attempt's feedback.
 
-**Whole-plan implementation:** the coder implements the entire plan in one run (`implement_strategy: plan`). Edits outside the plan's files are reverted and fail the attempt, except tolerated extras: a lockfile regenerated for a planned manifest, and up to `scope.max_unplanned_files` (default 3) other files, which are recorded, shown to the reviewer in `unplanned-changes.md`, and committed with the plan. Plan tasks that changed nothing fail the attempt. `implement_strategy: task` runs one invocation per task for models that edit one file reliably.
+**Whole-plan implementation:** the coder implements the entire plan in one run (`implement_strategy: plan`). `plan.yaml` is guidance: the coder may change any file in the repository, and a planned file may stay unchanged when its instructions say so. Changes outside the plan are not failures. They are recorded, shown to the reviewer in `unplanned-changes.md` with their diffs, and committed with the plan unless the reviewer rejects them. Plan tasks left unchanged are listed there too, and the reviewer must decide on each. `implement_strategy: task` runs one invocation per task for models that edit one file reliably.
 
-**Built-in QA:** `run-tests` judges the code with deterministic scope, test and lint evidence (`jira2pr verify-implementation`). `review` judges it with the reviewer's `review-verdict` block: `approve`, `changes_requested` (sent back to `implement`), or `escalate`.
+**Preflight:** before any agent runs, the repository's test command runs on the unmodified tree. A failure escalates to a human at once, so failures already in the repository are not blamed on the coder.
+
+**Built-in QA:** `run-tests` judges the code with deterministic test and lint evidence (`jira2pr verify-implementation`). `review` judges it with the reviewer's `review-verdict` block: `approve`, `changes_requested` (sent back to `implement`), or `escalate`.
 
 ## Development
 

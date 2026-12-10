@@ -25,7 +25,7 @@ from runtime.drivers.base import (
     AgentInvocationError,
     Driver,
 )
-from runtime.drivers.config import ExecutionConfig, ScopeSettings
+from runtime.drivers.config import ExecutionConfig
 from runtime.logging_config import get_logger
 
 logger = get_logger("backends.driver")
@@ -269,10 +269,10 @@ class DriverBackend(AgentBackend):
         )
 
         run_section = (
-            "Before finishing, run these commands and fix failures in your files:\n"
+            "Before finishing, run these commands and fix failures in the repository:\n"
             + "\n".join(f"- `{command}`" for command in (*commands, verify))
-            + f"\n\n`{verify}` also confirms that every plan task changed its file and "
-            "reports changes outside the plan."
+            + f"\n\n`{verify}` lists the changes outside plan.yaml and the plan tasks whose file "
+            "is unchanged. Neither is a failure, but both are shown to the reviewer."
         )
 
         message = "\n\n".join(
@@ -283,10 +283,11 @@ class DriverBackend(AgentBackend):
                 _feedback_section(read_files),
                 brief,
                 (
-                    "You may create, edit or delete ONLY these repository files:\n"
+                    "Plan files, which are the primary targets:\n"
                     f"{edit_list}\n\n"
-                    f"{_scope_rules(self._execution.scope)} "
-                    "If the work truly needs another file, name it and the reason in your reply."
+                    f"{_scope_rules()} "
+                    "Name every file you changed outside the plan, and any plan file you left "
+                    "unchanged, with the reason, in your reply."
                 ),
                 run_section,
                 "Do not run git commit, git push, or create pull requests.",
@@ -324,7 +325,8 @@ class DriverBackend(AgentBackend):
             repo_root=repo_root,
             tools=frozenset({FS_READ, FS_WRITE, SHELL_RUN}),
             shell_commands=commands,
-            write_scope=tuple(edit_files),
+            write_scope=(repo_root.resolve(),),
+            edit_files=tuple(edit_files),
         )
 
     def _verification_commands(self) -> tuple[str, ...]:
@@ -350,6 +352,7 @@ class DriverBackend(AgentBackend):
         json_schema: dict | None = None,
         output_file: Path | None = None,
         write_scope: tuple[Path, ...] = (),
+        edit_files: tuple[Path, ...] = (),
     ) -> AgentInvocation:
         settings = self._execution.role(role)
         return AgentInvocation(
@@ -367,6 +370,7 @@ class DriverBackend(AgentBackend):
             extra_args=settings.extra_args,
             output_file=output_file,
             write_scope=write_scope,
+            edit_files=edit_files,
         )
 
     def _invoke(self, **kwargs) -> str:
@@ -423,21 +427,13 @@ def _relative(path: Path, repo_root: Path) -> str:
         return str(path)
 
 
-def _scope_rules(scope: ScopeSettings) -> str:
-    """Describe what happens to changes outside the editable files."""
+def _scope_rules() -> str:
+    """Describe what the coder may change beyond the plan files."""
 
-    kept = []
-    if scope.allow_lockfiles:
-        kept.append("a lockfile regenerated for a manifest you edit (e.g. uv.lock for pyproject.toml)")
-    if scope.max_unplanned_files:
-        kept.append(f"up to {scope.max_unplanned_files} other file(s) in total, which the reviewer checks")
-    if not kept:
-        return "Changes to any other file are reverted automatically and fail the attempt."
     return (
-        "Avoid changing other files. jira2pr keeps "
-        + " and ".join(kept)
-        + ". Deleting files, editing protected paths (CI config, secrets, .jira2pr/), "
-        "or going over that limit is reverted automatically and fails the attempt."
+        "You may also change any other file inside the repository when the work needs it, "
+        "for example a test that depends on your change. Never write outside the repository. "
+        "Changes outside the plan are not failures: jira2pr records them and the reviewer checks each one."
     )
 
 

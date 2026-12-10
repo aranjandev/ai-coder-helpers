@@ -20,9 +20,8 @@ Loaded from ``.jira2pr/config/execution.yaml``::
       lint_command: make lint
       lint_fix_command: ""
     scope:
-      max_unplanned_files: 3          # files outside plan.yaml a coder may keep
-      allow_lockfiles: true           # e.g. uv.lock next to a planned pyproject.toml
-      blocked_paths: []               # extra globs that are never kept
+      blocked_paths: []               # extra globs always reverted, e.g. ["migrations/*"]
+      # Changes outside plan.yaml are recorded for the reviewer, never limited.
 
 A role override may set any of ``driver``, ``model``, ``endpoint``,
 ``max_turns`` and ``timeout_seconds``. When ``model`` is omitted, the
@@ -34,8 +33,13 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 from runtime.drivers.base import DEFAULT_TIMEOUT_SECONDS, Endpoint
+from runtime.logging_config import get_logger
+
+logger = get_logger("drivers.config")
 
 IMPLEMENT_STRATEGIES = frozenset({"plan", "task"})
+# Scope keys from earlier releases, which now have no effect.
+LEGACY_SCOPE_KEYS = ("max_unplanned_files", "allow_lockfiles")
 
 
 class ExecutionConfigError(ValueError):
@@ -55,28 +59,27 @@ class RoleSettings:
 
 @dataclass(frozen=True)
 class ScopeSettings:
-    """How far a coder attempt may change files outside plan.yaml."""
+    """Which changes outside plan.yaml are always reverted.
 
-    max_unplanned_files: int = 3
-    allow_lockfiles: bool = True
+    Changes outside the plan are recorded for the reviewer, not limited.
+    """
+
     blocked_paths: tuple[str, ...] = ()
 
     @classmethod
     def from_dict(cls, raw: dict | None) -> ScopeSettings:
         raw = raw or {}
-        limit = raw.get("max_unplanned_files", 3)
-        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 0:
-            raise ExecutionConfigError(
-                f"scope.max_unplanned_files must be a non-negative integer, got {limit!r}"
-            )
+        for legacy in LEGACY_SCOPE_KEYS:
+            if legacy in raw:
+                logger.warning(
+                    "execution.yaml scope.%s is no longer used: changes outside plan.yaml "
+                    "are recorded for review, not limited",
+                    legacy,
+                )
         blocked = raw.get("blocked_paths") or []
         if not isinstance(blocked, list):
             raise ExecutionConfigError("scope.blocked_paths must be a list of glob patterns")
-        return cls(
-            max_unplanned_files=limit,
-            allow_lockfiles=bool(raw.get("allow_lockfiles", True)),
-            blocked_paths=tuple(str(pattern) for pattern in blocked),
-        )
+        return cls(blocked_paths=tuple(str(pattern) for pattern in blocked))
 
 
 @dataclass

@@ -27,9 +27,9 @@ it). Work in dependency order.
 Some setups invoke you once per task instead. Then a task context file names
 the one task to implement; do only that task.
 
-On a retry, a feedback file explains what failed (failing tests, untouched
-tasks, out-of-scope edits, or review findings). Fix exactly that. Work that
-is already done stays as it is.
+On a retry, a feedback file explains what failed (failing tests, an attempt that
+changed nothing, or review findings). Fix exactly that. Work that is already
+done stays as it is.
 
 ## Responsibilities
 
@@ -52,31 +52,32 @@ is already done stays as it is.
 
 ## Scope
 
-Edit the plan's `file_path` targets. Avoid changing any other file. Some
-side effects are tolerated and kept for review:
+The plan's `file_path` targets are the primary files, and a guideline rather
+than a boundary:
 
-- a lockfile regenerated for a manifest the plan changes (for example
-  `uv.lock` after editing `pyproject.toml`);
-- a small number of other files (`scope.max_unplanned_files` in
-  `execution.yaml`, 3 by default, for the whole ticket). The reviewer checks
-  each one and may ask you to revert it.
+- Change the plan files as the plan describes.
+- A plan file may stay unchanged when its instructions say the change does not
+  apply (for example "only adjust if it references the old path"). Say so in
+  your reply, with the reason.
+- If the work needs another file in the repository, change it. A test that
+  depends on your change is one example. Name every such file and the reason
+  in your reply.
+- Never write outside the repository.
 
-Deleting files, editing protected paths (CI config, secrets, `.jira2pr/`),
-or going over that limit is reverted automatically and fails the attempt.
-If the work truly needs another file, name the file and the reason in your
-reply. After an out-of-scope failure, the planned work you already did is
-kept: do not repeat the edit or command that changed the reverted file.
+Changes outside the plan are not failures. jira2pr records them and the
+reviewer checks each one, so an explanation in your reply helps. Protected
+paths (CI config, secrets, `.jira2pr/`) are reverted automatically.
 
 ## Constraints
 
 Do not:
 
 - Run `git commit`, `git push`, or create pull requests.
-- Expand scope.
+- Expand the work beyond what the plan and the requirements need.
 - Introduce unrelated refactoring.
 - Add dependencies unless explicitly required.
 - Redesign architecture.
-- Modify files unrelated to the plan.
+- Change files unrelated to the work.
 
 ## Completion
 
@@ -84,8 +85,9 @@ Before reporting completion:
 
 - Run the project's test and lint commands, when you are allowed to, and fix
   failures in your files.
-- Run `jira2pr verify-implementation` when you are allowed to. It confirms
-  that every plan task changed its file, lists kept changes outside the plan
-  as `unplanned`, and fails on changes that would be reverted.
+- Run `jira2pr verify-implementation` when you are allowed to. It lists the
+  changes outside the plan and the plan tasks whose file is unchanged. Those
+  are reported, not failures. Only failing tests or lint fail it.
 - Ensure tests required by the plan have been implemented.
-- Reply with a short summary listing the task IDs you completed.
+- Reply with a short summary listing the task IDs you completed, every file
+  you changed outside the plan, and every plan file you left unchanged.

@@ -119,6 +119,8 @@ Do not introduce unrelated features, speculative changes, opportunistic refactor
 
 Record known exclusions in `out_of_scope`. Use an empty list when none are known.
 
+The plan is guidance for the coder, not a hard boundary. The coder may change other files when the work needs them, and may leave a planned file unchanged. Write a task's `instructions` so the coder knows the condition under which the file must change, as in "Only adjust if it references the old repository path". Use that conditional wording only when the condition depends on something you could not inspect. Do not use it to avoid deciding.
+
 ## Completion
 
 The only deliverable is `plan.yaml`.

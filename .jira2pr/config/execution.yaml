@@ -34,3 +34,5 @@ verification:
   test_command: make test
   lint_command: make lint
   lint_fix_command: uv run ruff check --fix
+scope:
+  blocked_paths: []

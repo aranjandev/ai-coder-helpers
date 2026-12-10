@@ -192,6 +192,9 @@ def render_states_table(workflow, registry) -> list[str]:
         if state.kind == "verification":
             judge = "`jira2pr verify-implementation`"
             worker = "— (deterministic)"
+        elif state.kind == "preflight":
+            judge = "test command on the unmodified repository"
+            worker = "— (deterministic)"
         elif state.worker == "reviewer":
             judge = "`review-verdict` block"
             worker = f"`{state.worker}`"

@@ -11,7 +11,7 @@ import pytest
 from assembler.platforms.runtime import RuntimeAssembler
 from assembler.registry import CanonicalRegistry
 from assembler.writer import FileWriter
-from runtime.backends.mock import DEFAULT_PLAN, MockBackend
+from runtime.backends.mock import DEFAULT_PLAN, DEFAULT_REVIEW, MockBackend
 from runtime.drivers.base import AgentInvocationError
 from runtime.workflow.approval import ApprovalError
 from runtime.workflow.deviations import ScopeDecision
@@ -54,7 +54,10 @@ class FakeSubprocess:
     """Stand-in for subprocess.run covering capabilities, git, and verification."""
 
     def __init__(self) -> None:
-        # Exit codes returned (in order) for `make test`; 0 once exhausted.
+        # The first `make test` is the preflight run on the unmodified repository.
+        self.preflight_exit_code = 0
+        self._preflight_done = False
+        # Exit codes returned (in order) for later `make test` calls; 0 once exhausted.
         self.test_exit_codes: list[int] = []
 
     def __call__(self, argv, *args, **kwargs):
@@ -73,8 +76,12 @@ class FakeSubprocess:
             result.stdout = "On branch main\nNothing to commit\n"
         elif "github.py" in text:
             result.stdout = "PR_URL=https://github.com/test/test/pull/1\nPR_NUMBER=1\n"
-        elif text == "make test" and self.test_exit_codes:
-            result.returncode = self.test_exit_codes.pop(0)
+        elif text == "make test":
+            if not self._preflight_done:
+                self._preflight_done = True
+                result.returncode = self.preflight_exit_code
+            elif self.test_exit_codes:
+                result.returncode = self.test_exit_codes.pop(0)
 
         return result
 
@@ -108,7 +115,7 @@ def test_happy_path_reaches_done(project, fake_subprocess):
     assert state.status == "completed"
     assert state.current_state == "done"
     assert [h["state"] for h in state.history] == [
-        "jira-ingest", "plan", "implement", "run-tests", "review", "submit",
+        "preflight", "jira-ingest", "plan", "implement", "run-tests", "review", "submit",
     ]
     assert set(state.artifacts) == {"requirements.md", "plan.yaml", "review.md", "pr-description.md"}
 
@@ -130,7 +137,7 @@ def test_retry_then_escalation(project, fake_subprocess):
     assert state.current_state == "human-review"
     assert state.retry_counts == {"plan": 3}
     assert state.escalations[0]["state"] == "plan"
-    assert [h["outcome"] for h in state.history] == ["success", "failure", "failure", "failure"]
+    assert [h["outcome"] for h in state.history] == ["success", "success", "failure", "failure", "failure"]
 
 
 def test_global_iteration_cap_forces_escalation(project, fake_subprocess):
@@ -185,8 +192,7 @@ def test_malformed_supervisor_output_treated_as_failure(project, fake_subprocess
     state = WorkflowExecutor(project, backend).start("feature", "PROJ-3")
     # jira-ingest allows 2 attempts; both fail, so it escalates.
     assert state.status == "escalated"
-    assert state.history[0]["outcome"] == "failure"
-    assert state.retry_counts == {"jira-ingest": 2}
+    assert state.history[1]["outcome"] == "failure"
 
 
 def test_failed_verification_routes_fix_back_to_implement(project, fake_subprocess):
@@ -199,7 +205,7 @@ def test_failed_verification_routes_fix_back_to_implement(project, fake_subproce
     assert state.retry_counts == {"implement-cycle": 1}
     assert [c["op"] for c in backend.calls].count("fix_repository") == 1
     assert [h["state"] for h in state.history] == [
-        "jira-ingest", "plan", "implement", "run-tests",
+        "preflight", "jira-ingest", "plan", "implement", "run-tests",
         "implement", "run-tests", "review", "submit",
     ]
 
@@ -314,7 +320,7 @@ def test_empty_diff_counts_as_implement_failure_and_escalates(task_project, fake
     state = WorkflowExecutor(task_project, backend).start("feature", "PROJ-11")
     assert state.status == "escalated"
     assert state.current_state == "human-review"
-    assert state.retry_counts == {"implement:T1": 4}
+    assert state.retry_counts == {"implement": 4}
     implement_history = [h for h in state.history if h["state"] == "implement"]
     assert [h["outcome"] for h in implement_history] == ["failure"] * 4
     assert all("no changes" in h["notes"] for h in implement_history)
@@ -323,7 +329,6 @@ def test_empty_diff_counts_as_implement_failure_and_escalates(task_project, fake
     feedback = json.loads((task_project.context_dir("PROJ-11") / "implement-feedback.json").read_text())
     assert feedback["attempt"] == 4
     assert feedback["source"] == "empty-diff"
-    assert feedback["resume_from"] == "T1"
     assert "made no changes" in feedback["reason"]
 
 
@@ -343,8 +348,8 @@ def test_backend_error_counts_as_implement_failure_then_recovers(task_project, f
 class SecondTaskNoOpBackend(MockBackend):
     """The second edit call of the first attempt changes nothing."""
 
-    def __init__(self) -> None:
-        super().__init__()
+    def __init__(self, **kwargs) -> None:
+        super().__init__(**kwargs)
         self.edit_calls = 0
 
     def edit_repository(self, **kwargs):
@@ -355,16 +360,13 @@ class SecondTaskNoOpBackend(MockBackend):
         return super().edit_repository(**kwargs)
 
 
-def test_task_without_change_fails_attempt_at_that_task(task_project, fake_subprocess):
-    backend = SecondTaskNoOpBackend()
+def test_task_without_change_is_reported_not_failed(task_project, fake_subprocess):
+    backend = SecondTaskNoOpBackend(artifact_responder=_review_accepting_unchanged_test)
     state = WorkflowExecutor(task_project, backend).start("feature", "PROJ-13")
     assert state.status == "completed"
-    assert state.retry_counts == {"implement:TEST1": 1}
-    # Attempt 2 resumes at TEST1. T1's edit from attempt 1 is kept and not re-run.
-    assert backend.edit_calls == 3
-    edited = [c["files"][0] for c in backend.calls if c["op"] == "edit_repository"]
-    assert edited[0] != edited[1]
-    assert edited[2] == edited[1]
+    assert state.retry_counts == {}
+    assert backend.edit_calls == 2
+    assert [h["outcome"] for h in state.history if h["state"] == "implement"] == ["success"]
 
 
 class SecondTaskFailsOnceBackend(MockBackend):
@@ -487,27 +489,37 @@ def test_failing_tests_reopen_a_finding_until_the_repair_fixes_it(project, fake_
     assert json.loads(archived[0].read_text())["findings"][0]["status"] == "addressed"
 
 
-def test_plan_mode_untouched_tasks_fail_the_attempt(project, fake_subprocess):
-    # Whole-plan pass that changes nothing: every task is reported untouched,
-    # retries re-run the whole plan, and one implement counter is used.
+def test_plan_mode_pass_that_changes_nothing_fails_as_empty_diff(project, fake_subprocess):
+    # Whole-plan pass that changes nothing anywhere: retries re-run the whole
+    # plan, and one implement counter is used.
     backend = NoEditBackend()
     state = WorkflowExecutor(project, backend).start("feature", "PROJ-20")
     assert state.status == "escalated"
     assert state.retry_counts == {"implement": 4}
     feedback = json.loads((project.context_dir("PROJ-20") / "implement-feedback.json").read_text())
-    assert feedback["source"] == "untouched-tasks"
-    assert "T1" in feedback["reason"] and "TEST1" in feedback["reason"]
+    assert feedback["source"] == "empty-diff"
     assert feedback["resume_from"] is None
     edits = [c for c in backend.calls if c["op"] == "edit_repository"]
     assert len(edits) == 4
     assert all(len(c["files"]) == 2 for c in edits)
 
 
+def _review_accepting_unchanged_test(name: str) -> str | None:
+    """Review that explicitly accepts the unchanged test file of the default plan."""
+    if name != "review.md":
+        return None
+    return (
+        "# Review\n\n"
+        "tests/test_example.py is unchanged: its condition does not apply here, so I accept that.\n\n"
+        "```review-verdict\nverdict: approve\nreason: Implementation satisfies the requirements.\n```\n"
+    )
+
+
 class PartialPlanBackend(MockBackend):
     """Implements only the first plan file on its first pass."""
 
-    def __init__(self) -> None:
-        super().__init__()
+    def __init__(self, **kwargs) -> None:
+        super().__init__(**kwargs)
         self.passes = 0
 
     def edit_repository(self, **kwargs):
@@ -518,14 +530,14 @@ class PartialPlanBackend(MockBackend):
         return super().edit_repository(**kwargs)
 
 
-def test_plan_mode_retry_reports_only_untouched_task(project, fake_subprocess):
-    backend = PartialPlanBackend()
+def test_plan_mode_untouched_task_is_reported_not_failed(project, fake_subprocess):
+    backend = PartialPlanBackend(artifact_responder=_review_accepting_unchanged_test)
     state = WorkflowExecutor(project, backend).start("feature", "PROJ-21")
     assert state.status == "completed"
-    assert state.retry_counts == {"implement": 1}
-    failed = [h for h in state.history if h["state"] == "implement" and h["outcome"] == "failure"]
-    assert len(failed) == 1
-    assert "TEST1" in failed[0]["notes"] and "T1," not in failed[0]["notes"]
+    assert state.retry_counts == {}
+    implement = [h["outcome"] for h in state.history if h["state"] == "implement"]
+    assert implement == ["success"]
+    assert backend.passes == 1
 
 
 class OutOfScopeBackend(MockBackend):
@@ -536,44 +548,22 @@ class OutOfScopeBackend(MockBackend):
         return super().edit_repository(**kwargs)
 
 
-def test_plan_mode_reverts_out_of_scope_edits(project, fake_subprocess):
+def test_protected_changes_are_reverted_without_failing_the_attempt(project, fake_subprocess):
     rejected = ScopeDecision(rejected={"stray.txt": "protected path"})
     with patch("runtime.workflow.worker_invoker.settle_scope", return_value=rejected) as settle:
         state = WorkflowExecutor(project, OutOfScopeBackend()).start("feature", "PROJ-22")
     assert settle.called
     implement = [h for h in state.history if h["state"] == "implement"]
-    assert implement[0]["outcome"] == "failure"
-    assert "stray.txt (protected path)" in implement[0]["notes"]
+    assert [h["outcome"] for h in implement] == ["success"]
+    assert state.status == "completed"
 
 
-class EditsOnceBackend(MockBackend):
-    """Implements the plan on the first pass; later passes find nothing to do."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.passes = 0
-
-    def edit_repository(self, **kwargs):
-        self.passes += 1
-        if self.passes == 1:
-            return super().edit_repository(**kwargs)
-        self.calls.append({"op": "edit_repository", "files": [str(p) for p in kwargs["edit_files"]]})
-
-
-def test_retry_after_out_of_scope_failure_keeps_the_finished_work(project, fake_subprocess):
-    # Attempt 1 finishes the plan but also changes a file that gets reverted. The
-    # planned edits stay, so attempt 2 has nothing to change and must not fail.
-    decisions = iter([ScopeDecision(rejected={"stray.txt": "protected path"})])
-    with patch(
-        "runtime.workflow.worker_invoker.settle_scope",
-        side_effect=lambda *args, **kwargs: next(decisions, ScopeDecision()),
-    ):
-        state = WorkflowExecutor(project, EditsOnceBackend()).start("feature", "PROJ-23")
+def test_unplanned_file_written_by_an_attempt_does_not_fail_it(project, fake_subprocess):
+    state = WorkflowExecutor(project, OutOfScopeBackend()).start("feature", "PROJ-23")
 
     assert state.status == "completed"
-    assert state.retry_counts == {"implement": 1}
-    implement = [h["outcome"] for h in state.history if h["state"] == "implement"]
-    assert implement == ["failure", "success"]
+    assert [h["outcome"] for h in state.history if h["state"] == "implement"] == ["success"]
+    assert (project.core_dir.parent / "stray.txt").exists()
 
 
 # ----------------------------------------------------------------------
@@ -600,6 +590,10 @@ def test_step_protocol_round_trip(project, fake_subprocess):
     executor = WorkflowExecutor(project, MockBackend())
     executor.create("feature", key)
 
+    # Preflight is a deterministic state: the orchestrator just records it.
+    assert executor.next_action(key)["action"] == "record"
+    assert executor.record(key)["next_state"] == "jira-ingest"
+
     action = executor.next_action(key)
     assert action["action"] == "invoke" and action["agent"] == "jira-reader"
     assert "validate-artifact" in action["message"]
@@ -615,9 +609,9 @@ def test_step_protocol_round_trip(project, fake_subprocess):
 
     action = executor.next_action(key)
     assert action["agent"] == "coder"
-    assert len(action["write_scope"]) == 2
+    assert len(action["edit_files"]) == 2
     assert "T1" in action["message"] and "TEST1" in action["message"]
-    for path in action["write_scope"]:
+    for path in action["edit_files"]:
         Path(path).parent.mkdir(parents=True, exist_ok=True)
         Path(path).write_text("# implemented\n", encoding="utf-8")
     assert executor.record(key)["next_state"] == "run-tests"
@@ -631,8 +625,8 @@ def test_step_protocol_round_trip(project, fake_subprocess):
     assert executor.record(key)["next_state"] == "submit"
 
     state = StateManager(project.core_dir).load(key)
-    assert state.total_iterations == 5
-    assert [h["state"] for h in state.history] == ["jira-ingest", "plan", "implement", "run-tests", "review"]
+    assert state.total_iterations == 6
+    assert [h["state"] for h in state.history] == ["preflight", "jira-ingest", "plan", "implement", "run-tests", "review"]
 
 
 def test_step_protocol_reports_invalid_external_output(project, fake_subprocess):
@@ -642,6 +636,9 @@ def test_step_protocol_reports_invalid_external_output(project, fake_subprocess)
 
     with pytest.raises(Exception, match="Run `jira2pr next PROJ-31` first"):
         executor.record(key)
+
+    executor.next_action(key)
+    assert executor.record(key)["next_state"] == "jira-ingest"
 
     action = executor.next_action(key)
     Path(action["output_file"]).write_text("Here you go!\n\nno headings\n", encoding="utf-8")
@@ -654,7 +651,7 @@ def test_step_protocol_reports_invalid_external_output(project, fake_subprocess)
     assert "A previous attempt was rejected" in retry["message"]
 
 
-def test_step_protocol_flags_untouched_plan_tasks(project, fake_subprocess):
+def test_step_protocol_accepts_untouched_plan_tasks(project, fake_subprocess):
     key = "PROJ-32"
     sm = StateManager(project.core_dir)
     sm.create(key, "feature", "implement")
@@ -664,14 +661,14 @@ def test_step_protocol_flags_untouched_plan_tasks(project, fake_subprocess):
 
     executor = WorkflowExecutor(project, MockBackend())
     action = executor.next_action(key)
-    first = Path(action["write_scope"][0])
+    first = Path(action["edit_files"][0])
     first.parent.mkdir(parents=True, exist_ok=True)
     first.write_text("# only the first task\n", encoding="utf-8")
 
+    # TEST1's file is left unchanged: reported for the reviewer, not a failure.
     result = executor.record(key)
-    assert result["outcome"] == "failure"
-    assert "TEST1" in result["reason"]
-    assert result["next_state"] == "implement"
+    assert result["outcome"] == "success"
+    assert result["next_state"] == "run-tests"
 
 
 # ----------------------------------------------------------------------
@@ -692,7 +689,7 @@ def test_plan_approval_pauses_then_approve_and_resume_completes(project, fake_su
     state = executor.start("feature", "PROJ-40")
     assert state.status == "awaiting_approval"
     assert state.current_state == "implement"
-    assert [h["state"] for h in state.history] == ["jira-ingest", "plan"]
+    assert [h["state"] for h in state.history] == ["preflight", "jira-ingest", "plan"]
     assert "edit_repository" not in [c["op"] for c in backend.calls]
 
     # Resuming without approving must not continue.
@@ -779,3 +776,51 @@ def test_step_protocol_returns_await_approval(project, fake_subprocess):
 
     executor.approve(key)
     assert executor.next_action(key)["action"] != "await_approval"
+
+
+# ----------------------------------------------------------------------
+# Preflight gate
+# ----------------------------------------------------------------------
+
+
+def test_failing_preflight_tests_escalate_before_any_agent_runs(project, fake_subprocess):
+    fake_subprocess.preflight_exit_code = 1
+    backend = MockBackend()
+    state = WorkflowExecutor(project, backend).start("feature", "PROJ-50")
+
+    assert state.status == "escalated"
+    assert state.current_state == "human-review"
+    assert [h["state"] for h in state.history] == ["preflight"]
+    assert "preflight tests fail" in state.escalations[0]["reason"].lower()
+    assert backend.calls == []
+    results = project.context_dir("PROJ-50") / "preflight-test-results.txt"
+    assert "status: FAIL" in results.read_text(encoding="utf-8")
+
+
+def test_missing_test_command_skips_preflight(project, fake_subprocess):
+    project.execution = replace(
+        project.execution, verification={**project.execution.verification, "test_command": ""}
+    )
+    executor = WorkflowExecutor(project, MockBackend())
+    executor.create("feature", "PROJ-51")
+
+    state, finished = executor.step("PROJ-51")
+
+    assert not finished
+    assert state.history[0]["state"] == "preflight"
+    assert state.history[0]["outcome"] == "success"
+    assert state.current_state == "jira-ingest"
+    assert not (project.context_dir("PROJ-51") / "preflight-test-results.txt").exists()
+
+
+def test_review_must_decide_on_unchanged_plan_tasks(project, fake_subprocess):
+    # DEFAULT_REVIEW never mentions tests/test_example.py, which the coder left unchanged.
+    backend = PartialPlanBackend(artifact_responder=lambda name: DEFAULT_REVIEW if name == "review.md" else None)
+    state = WorkflowExecutor(project, backend).start("feature", "PROJ-24")
+
+    review_outcomes = [h["outcome"] for h in state.history if h["state"] == "review"]
+    assert review_outcomes and set(review_outcomes) == {"invalid_output"}
+    assert state.status == "escalated"
+    feedback = json.loads((project.context_dir("PROJ-24") / "review-feedback.json").read_text())
+    assert feedback["source"] == "review-validation"
+    assert "tests/test_example.py" in feedback["reason"]

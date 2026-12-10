@@ -81,6 +81,12 @@ Include:
 - Priority
 - Status
 - Labels
+- Plan Approval Required
+
+`Plan Approval Required` must be exactly `Yes`, `No` or `Unspecified`, written as
+`- **Plan Approval Required:** <value>`. Copy the ticket's own "Plan approval required"
+answer. Use `Unspecified` when the ticket does not state one. The executor reads this
+field to decide whether to pause for human approval after planning.
 
 ## Description
 

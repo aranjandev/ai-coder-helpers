@@ -61,7 +61,8 @@ class StateSpec:
     max_attempts: int | None = None
     # "worker": an LLM worker runs, then success is judged by the supervisor
     # (or the reviewer verdict / plain success when no criteria apply).
-    # "verification": deterministic test + lint run, no worker.
+    # "verification": deterministic test + lint run after implementation, no worker.
+    # "preflight": deterministic test run on the unmodified repository, before any worker.
     kind: str = "worker"
     # False when the worker's success is final without a supervisor call.
     # Deterministic checks that follow the worker (run-tests) are the judge.

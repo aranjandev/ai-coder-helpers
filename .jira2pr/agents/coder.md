@@ -29,9 +29,9 @@ it). Work in dependency order.
 Some setups invoke you once per task instead. Then a task context file names
 the one task to implement; do only that task.
 
-On a retry, a feedback file explains what failed (failing tests, untouched
-tasks, out-of-scope edits, or review findings). Fix exactly that. Work that
-is already done stays as it is.
+On a retry, a feedback file explains what failed (failing tests, an attempt that
+changed nothing, or review findings). Fix exactly that. Work that is already
+done stays as it is.
 
 ## Responsibilities
 
@@ -54,20 +54,32 @@ is already done stays as it is.
 
 ## Scope
 
-Edit only the plan's `file_path` targets. Changes to any other file are
-reverted automatically and fail the attempt. If the work truly needs another
-file, do not edit it; name the file and the reason in your reply.
+The plan's `file_path` targets are the primary files, and a guideline rather
+than a boundary:
+
+- Change the plan files as the plan describes.
+- A plan file may stay unchanged when its instructions say the change does not
+  apply (for example "only adjust if it references the old path"). Say so in
+  your reply, with the reason.
+- If the work needs another file in the repository, change it. A test that
+  depends on your change is one example. Name every such file and the reason
+  in your reply.
+- Never write outside the repository.
+
+Changes outside the plan are not failures. jira2pr records them and the
+reviewer checks each one, so an explanation in your reply helps. Protected
+paths (CI config, secrets, `.jira2pr/`) are reverted automatically.
 
 ## Constraints
 
 Do not:
 
 - Run `git commit`, `git push`, or create pull requests.
-- Expand scope.
+- Expand the work beyond what the plan and the requirements need.
 - Introduce unrelated refactoring.
 - Add dependencies unless explicitly required.
 - Redesign architecture.
-- Modify files unrelated to the plan.
+- Change files unrelated to the work.
 
 ## Completion
 
@@ -75,7 +87,9 @@ Before reporting completion:
 
 - Run the project's test and lint commands, when you are allowed to, and fix
   failures in your files.
-- Run `jira2pr verify-implementation` when you are allowed to. It confirms
-  that every plan task changed its file and nothing outside the plan changed.
+- Run `jira2pr verify-implementation` when you are allowed to. It lists the
+  changes outside the plan and the plan tasks whose file is unchanged. Those
+  are reported, not failures. Only failing tests or lint fail it.
 - Ensure tests required by the plan have been implemented.
-- Reply with a short summary listing the task IDs you completed.
+- Reply with a short summary listing the task IDs you completed, every file
+  you changed outside the plan, and every plan file you left unchanged.

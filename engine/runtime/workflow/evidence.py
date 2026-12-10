@@ -32,6 +32,7 @@ from runtime.workflow.loader import RuntimeProject
 logger = get_logger("workflow.evidence")
 
 DEFAULT_COMMAND_TIMEOUT_SECONDS = 600
+PREFLIGHT_RESULTS_FILENAME = "preflight-test-results.txt"
 
 MAX_SUCCESS_OUTPUT_LINES = 30
 MAX_FAILURE_OUTPUT_CHARS = 20_000
@@ -257,6 +258,40 @@ def collect_implementation_evidence(
     )
 
     return evidence
+
+
+def run_preflight_tests(
+    *,
+    project: RuntimeProject,
+    ticket_key: str,
+    timeout: int = DEFAULT_COMMAND_TIMEOUT_SECONDS,
+) -> CommandResult | None:
+    """Run the test command on the unmodified repository before any agent works.
+
+    Returns None when no test command is configured. The result is saved to
+    ``preflight-test-results.txt`` in the ticket's context directory.
+    """
+
+    command = project.verification_config().get("test_command", "")
+    if not command.strip():
+        logger.info("No test command configured; preflight tests skipped")
+        return None
+
+    repo_root = project.core_dir.parent.resolve()
+    context_dir = project.context_dir(ticket_key)
+    context_dir.mkdir(parents=True, exist_ok=True)
+
+    result = _run_verification_command(
+        command=command,
+        repo_root=repo_root,
+        timeout=timeout,
+        label="preflight tests",
+    )
+    _write_command_result(
+        path=context_dir / PREFLIGHT_RESULTS_FILENAME,
+        result=result,
+    )
+    return result
 
 
 def load_implementation_evidence(

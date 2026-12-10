@@ -135,10 +135,10 @@ def validate(
 
                 continue
 
-            if state.kind == "verification":
+            if state.kind in ("verification", "preflight"):
                 if state.worker is not None:
                     errors.append(
-                        f"{key}.worker: verification state must not declare a worker"
+                        f"{key}.worker: {state.kind} state must not declare a worker"
                     )
 
             elif state.worker is None:
