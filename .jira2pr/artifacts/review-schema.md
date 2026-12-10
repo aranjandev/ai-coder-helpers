@@ -159,8 +159,8 @@ findings:
     instruction: "Discard worklist inputs that belong only to discarded duplicate rows."
 ```
 
-`changes_requested` requires `findings`. Each `file` must be an exact `file_path` from `plan.yaml`, and each
-`instruction` says what to change in that file.
+`changes_requested` requires `findings`. Each `file` must be an exact `file_path` from `plan.yaml` or a file
+listed in `unplanned-changes.md`, and each `instruction` says what to change in that file.
 
 For an approved implementation:
 

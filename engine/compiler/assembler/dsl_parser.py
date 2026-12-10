@@ -80,10 +80,10 @@ def parse_workflow_file(path: Path, root: Path) -> WorkflowSpec | None:
         state_raw = state_raw or {}
         transitions_raw = state_raw.get("transitions") or {}
         kind = state_raw.get("kind", "worker")
-        if kind not in ("worker", "verification"):
+        if kind not in ("worker", "verification", "preflight"):
             raise ValueError(
                 f"{path}: state '{state_name}' has unknown kind {kind!r} "
-                "(expected 'worker' or 'verification')"
+                "(expected 'worker', 'verification' or 'preflight')"
             )
         states[state_name] = StateSpec(
             name=state_name,

@@ -18,6 +18,7 @@ Report the final status and history it prints.
 
 | State | Worker | Judged by | Max Attempts |
 |-------|--------|-----------|--------------|
+| `preflight` | — (deterministic) | test command on the unmodified repository | 1 |
 | `jira-ingest` | `jira-reader` | validator + supervisor (`jira-ingest`) | 2 |
 | `plan` | `planner` | validator + supervisor (`planning`) | 3 |
 | `implement` | `coder` | deterministic checks | 4 |

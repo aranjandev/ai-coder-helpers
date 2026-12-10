@@ -4,7 +4,12 @@ import subprocess
 from pathlib import Path
 
 import pytest
-from runtime.workflow.task_scope import capture_scope, revert_out_of_scope
+from runtime.workflow.task_scope import (
+    capture_scope,
+    revert_out_of_scope,
+    tree_changed_since,
+    tree_fingerprint,
+)
 
 
 def _git(repo: Path, *args: str) -> None:
@@ -88,3 +93,16 @@ def test_jira2pr_runtime_data_is_never_reverted(repo: Path):
 
     assert reverted == [".jira2pr/artifacts/T-1/review.md"]
     assert log.read_text(encoding="utf-8") == "start\nmore\n"
+
+
+def test_tree_changed_since_sees_plan_targets_and_other_files(repo: Path):
+    targets = [repo / "allowed.py"]
+    before = tree_fingerprint(repo, targets)
+    assert tree_changed_since(before, repo, targets) == []
+
+    (repo / "other.py").write_text("b = 2\n", encoding="utf-8")
+    assert tree_changed_since(before, repo, targets) == ["other.py"]
+
+    before = tree_fingerprint(repo, targets)
+    (repo / "allowed.py").write_text("a = 2\n", encoding="utf-8")
+    assert tree_changed_since(before, repo, targets) == ["allowed.py"]

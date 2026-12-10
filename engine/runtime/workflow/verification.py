@@ -8,20 +8,16 @@ The same checks run in every execution mode:
 
 Checks:
 
-1. **Scope.** Files changed since the implementation baseline must be plan
-   ``file_path`` targets or recorded deviations (see ``deviations.py``).
-   Files that were already dirty when implementation started, and anything
-   under ``.jira2pr/``, are ignored. With scope settings, new changes the
-   deviation policy would keep are reported as ``unplanned`` instead of
-   failing.
-2. **Untouched tasks.** Every plan task must have changed its file relative
-   to the baseline: ``create`` targets exist, ``delete`` targets are gone,
-   and ``modify`` targets differ.
+1. **Unplanned changes.** Files changed outside plan.yaml are recorded for the
+   reviewer (see ``deviations.py``). They do not fail the check. Only protected
+   paths are reverted, silently.
+2. **Plan tasks with no change.** A plan task whose file is unchanged is listed
+   for the reviewer. It does not fail the check, because plan.yaml is guidance.
 3. **Tests and lint.** The configured commands run and their output is
-   saved as evidence (see ``evidence.py``).
+   saved as evidence (see ``evidence.py``). Only these can fail verification.
 
 The baseline is written once per ticket, at the first ``implement`` visit,
-so retries and review cycles are judged against the original repository.
+so the untouched-task check compares against the original repository.
 """
 
 from __future__ import annotations
@@ -39,8 +35,7 @@ from runtime.logging_config import get_logger
 from runtime.workflow.deviations import (
     active_deviations,
     authorized_files,
-    classify,
-    unplanned_count,
+    keep_working_tree_changes,
     write_unplanned_report,
 )
 from runtime.workflow.evidence import (
@@ -53,7 +48,6 @@ from runtime.workflow.task_scope import changed_paths
 logger = get_logger("workflow.verification")
 
 BASELINE_FILENAME = "implement-baseline.json"
-IGNORED_PREFIXES = (".jira2pr/",)
 
 
 @dataclass(frozen=True)
@@ -61,45 +55,25 @@ class PlanEntry:
     id: str
     file_path: str
     edit_mode: str
+    instructions: str = ""
 
 
 @dataclass
 class VerificationReport:
-    out_of_scope: list[str] = field(default_factory=list)
+    # Plan task IDs whose file is unchanged. Listed for the reviewer, never a failure.
     untouched_tasks: list[str] = field(default_factory=list)
     evidence: ImplementationEvidence | None = None
-    # Why each out_of_scope file cannot be kept, when a scope policy was applied.
-    out_of_scope_reasons: dict[str, str] = field(default_factory=dict)
-    # New out-of-scope changes the scope policy keeps: path -> {"kind": ...}.
+    # Changes outside plan.yaml, recorded for the reviewer: path -> {"kind": ...}.
     unplanned: dict[str, dict] = field(default_factory=dict)
-
-    @property
-    def scope_passed(self) -> bool:
-        return not self.out_of_scope and not self.untouched_tasks
+    # Protected paths that were reverted, with the reason.
+    reverted: dict[str, str] = field(default_factory=dict)
 
     @property
     def passed(self) -> bool:
-        return self.scope_passed and (
-            self.evidence is None or self.evidence.verification_passed
-        )
+        return self.evidence is None or self.evidence.verification_passed
 
     def reasons(self) -> list[str]:
         reasons: list[str] = []
-        if self.out_of_scope:
-            reasons.append(
-                "Files outside plan.yaml were changed: "
-                + ", ".join(
-                    f"{path} ({self.out_of_scope_reasons[path]})"
-                    if path in self.out_of_scope_reasons
-                    else path
-                    for path in self.out_of_scope
-                )
-            )
-        if self.untouched_tasks:
-            reasons.append(
-                "Plan tasks made no change to their file: "
-                + ", ".join(self.untouched_tasks)
-            )
         if self.evidence is not None:
             if not self.evidence.tests_passed:
                 reasons.append(f"Tests failed; see {self.evidence.test_results_path}")
@@ -110,8 +84,8 @@ class VerificationReport:
     def to_dict(self) -> dict:
         data: dict = {
             "passed": self.passed,
-            "out_of_scope": self.out_of_scope,
             "unplanned": sorted(self.unplanned),
+            "reverted": sorted(self.reverted),
             "untouched_tasks": self.untouched_tasks,
             "reasons": self.reasons(),
         }
@@ -131,6 +105,7 @@ def load_plan_entries(plan_path: Path) -> list[PlanEntry]:
             id=str(raw["id"]).strip(),
             file_path=str(raw["file_path"]).strip().removeprefix("./"),
             edit_mode=str(raw["edit_mode"]),
+            instructions=str(raw.get("instructions") or "").strip(),
         )
         for section in ("tasks", "tests")
         for raw in data.get(section) or []
@@ -170,64 +145,60 @@ def ensure_baseline(
     return path
 
 
+def unchanged_plan_tasks(*, context_dir: Path, repo_root: Path, plan_path: Path) -> list[dict[str, str]]:
+    """Return plan tasks whose file is unchanged since the baseline (read-only).
+
+    Each item has ``id``, ``file_path`` and ``instructions``. These are not
+    failures: the reviewer checks whether the task's condition really holds.
+    """
+
+    repo_root = repo_root.resolve()
+    baseline = _read_baseline(context_dir)
+    before = baseline.get("files", {}) if baseline else None
+    return [
+        {"id": entry.id, "file_path": entry.file_path, "instructions": entry.instructions}
+        for entry in load_plan_entries(plan_path)
+        if not _task_touched(entry, repo_root, before)
+    ]
+
+
 def check_scope(
     *,
     context_dir: Path,
     repo_root: Path,
     plan_path: Path,
-    settings: ScopeSettings | None = None,
+    settings: ScopeSettings,
+    state_name: str,
 ) -> VerificationReport:
-    """Run the scope and untouched-task checks (no commands).
+    """Settle changes outside the plan and list plan tasks with no change (no commands).
 
-    Without ``settings`` every change outside the plan and the recorded
-    deviations is out of scope. With ``settings`` the deviation policy is
-    applied: changes it would keep are returned in ``unplanned`` (not
-    recorded), and only the rest are out of scope.
+    Protected paths are reverted. Every other change outside the plan is
+    recorded for the reviewer. Nothing here fails the attempt.
     """
 
     repo_root = repo_root.resolve()
-    entries = load_plan_entries(plan_path)
     baseline = _read_baseline(context_dir)
-    active = active_deviations(context_dir, repo_root)
-
-    plan_files = {entry.file_path for entry in entries}
-    allowed = plan_files | set(active)
     ignored = set(baseline.get("dirty", [])) if baseline else set()
+    plan_files = {entry.file_path for entry in load_plan_entries(plan_path)}
 
-    out_of_scope = sorted(
-        rel
-        for rel in changed_paths(repo_root)
-        if rel not in allowed
-        and rel not in ignored
-        and not rel.startswith(IGNORED_PREFIXES)
+    decision = keep_working_tree_changes(
+        repo_root=repo_root,
+        plan_files=plan_files,
+        ignored=ignored,
+        context_dir=context_dir,
+        state_name=state_name,
+        settings=settings,
+    )
+    untouched = unchanged_plan_tasks(
+        context_dir=context_dir,
+        repo_root=repo_root,
+        plan_path=plan_path,
     )
 
-    reasons: dict[str, str] = {}
-    unplanned: dict[str, dict] = {}
-    if settings is not None and out_of_scope:
-        decision = classify(
-            out_of_scope,
-            repo_root=repo_root,
-            manifests=allowed,
-            settings=settings,
-            unplanned_in_use=unplanned_count(active),
-        )
-        out_of_scope = sorted(decision.rejected)
-        reasons = decision.rejected
-        unplanned = decision.kept
-
-    before = baseline.get("files", {}) if baseline else None
-    untouched = [
-        entry.id
-        for entry in entries
-        if not _task_touched(entry, repo_root, before)
-    ]
-
     return VerificationReport(
-        out_of_scope=out_of_scope,
-        untouched_tasks=untouched,
-        out_of_scope_reasons=reasons,
-        unplanned=unplanned,
+        untouched_tasks=[task["id"] for task in untouched],
+        unplanned=active_deviations(context_dir, repo_root),
+        reverted=decision.rejected,
     )
 
 
@@ -236,13 +207,12 @@ def verify_implementation(
     ticket_key: str,
     *,
     run_commands: bool = True,
-    scope_settings: ScopeSettings | None = None,
 ) -> VerificationReport:
     """Run every deterministic implementation check for a ticket.
 
-    ``scope_settings`` applies the deviation policy to new out-of-scope
-    changes (the coder's self-check). Workflow verification leaves it unset:
-    by then every kept change has been recorded.
+    Only the test and lint commands can fail the report. Changes outside the
+    plan and plan tasks with no change are written to ``unplanned-changes.md``
+    for the reviewer.
     """
 
     repo_root = project.core_dir.parent.resolve()
@@ -256,16 +226,21 @@ def verify_implementation(
         context_dir=context_dir,
         repo_root=repo_root,
         plan_path=plan_path,
-        settings=scope_settings,
+        settings=project.execution.scope,
+        state_name="run-tests",
+    )
+    write_unplanned_report(
+        context_dir=context_dir,
+        repo_root=repo_root,
+        skipped_tasks=unchanged_plan_tasks(
+            context_dir=context_dir,
+            repo_root=repo_root,
+            plan_path=plan_path,
+        ),
     )
 
     if run_commands:
         verification = project.verification_config()
-        write_unplanned_report(
-            context_dir=context_dir,
-            repo_root=repo_root,
-            settings=project.execution.scope,
-        )
         report.evidence = collect_implementation_evidence(
             project=project,
             ticket_key=ticket_key,
@@ -282,8 +257,8 @@ def verify_implementation(
         )
 
     logger.info(
-        "Implementation verification: scope=%s untouched=%s passed=%s",
-        "PASS" if not report.out_of_scope else "FAIL",
+        "Implementation verification: unplanned=%d untouched=%s passed=%s",
+        len(report.unplanned),
         report.untouched_tasks or "none",
         report.passed,
     )

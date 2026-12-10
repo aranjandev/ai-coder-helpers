@@ -1,22 +1,18 @@
-"""Unplanned file changes a coder may keep.
+"""Unplanned file changes: recorded for the reviewer, never a failure.
 
-The coder edits the ``file_path`` targets in plan.yaml. Some changes outside
-them are harmless, such as a lockfile regenerated next to a planned manifest,
-or a small helper the plan missed. These are kept rather than failing the
-attempt. They are recorded in ``deviations.json``, shown to the reviewer in
-``unplanned-changes.md``, and committed with the planned files.
+The coder is guided by the ``file_path`` targets in plan.yaml, but plan.yaml is
+a guideline, not a boundary. A coder may change any file inside the repository,
+may leave a planned file untouched, and may create or delete files the plan did
+not list. None of that fails an attempt. Instead, every change outside the plan
+is recorded in ``deviations.json``, shown to the reviewer in
+``unplanned-changes.md`` (with diffs), and committed with the planned files.
 
-Each changed file outside the allowed set is classified:
+Only two kinds of change are reverted, and both are silent:
 
-1. Deletions and protected paths (CI config, secrets, ``.jira2pr/``) are
-   rejected.
-2. A lockfile in the directory of an allowed manifest, or above it, is kept
-   and not counted (``scope.allow_lockfiles``).
-3. Other files are kept while the ticket's unplanned files stay within
-   ``scope.max_unplanned_files``. Otherwise every new unplanned file of the
-   attempt is rejected.
+1. Protected paths (``.jira2pr/``, CI config, secrets, ``scope.blocked_paths``).
+2. Symlinks that point outside the repository.
 
-Rejected files are reverted and fail the attempt.
+The reviewer decides about everything recorded here, see the reviewer agent.
 """
 
 from __future__ import annotations
@@ -24,6 +20,7 @@ from __future__ import annotations
 import fnmatch
 import json
 import subprocess
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
@@ -35,6 +32,7 @@ from runtime.workflow.task_scope import (
     ScopeSnapshot,
     changed_paths,
     find_out_of_scope,
+    restore_from_head,
     revert_paths,
 )
 
@@ -45,6 +43,7 @@ REPORT_FILENAME = "unplanned-changes.md"
 
 KIND_LOCKFILE = "lockfile"
 KIND_UNPLANNED = "unplanned"
+KIND_DELETED = "deleted"
 
 # Manifest file name -> lockfiles that package managers regenerate from it.
 LOCKFILES: dict[str, tuple[str, ...]] = {
@@ -66,7 +65,7 @@ LOCKFILES: dict[str, tuple[str, ...]] = {
     "mix.exs": ("mix.lock",),
 }
 
-# Never kept, whatever the budget. Patterns without "/" also match the file name.
+# Always reverted, whatever the scope settings. Patterns without "/" also match the file name.
 PROTECTED_PATHS: tuple[str, ...] = (
     ".jira2pr/*",
     ".github/workflows/*",
@@ -87,6 +86,10 @@ _ENV_TEMPLATE_SUFFIXES = (".example", ".sample", ".template")
 
 MAX_REPORT_DIFF_LINES = 200
 
+# Written by jira2pr itself, never a coder edit.
+IGNORED_PREFIXES = (".jira2pr/",)
+TEST_PATH_HINTS = ("tests/", "test/", "__tests__/", "spec/")
+
 
 @dataclass
 class ScopeDecision:
@@ -94,11 +97,8 @@ class ScopeDecision:
 
     # path -> {"kind": ..., and "manifest" for lockfiles}
     kept: dict[str, dict] = field(default_factory=dict)
-    # path -> reason it cannot be kept
+    # path -> reason it is reverted (protected paths, symlinks out of the repository)
     rejected: dict[str, str] = field(default_factory=dict)
-
-    def rejection_summary(self) -> str:
-        return "; ".join(f"{path} ({reason})" for path, reason in sorted(self.rejected.items()))
 
 
 def is_protected(rel: str, extra: tuple[str, ...] = ()) -> bool:
@@ -135,45 +135,42 @@ def lockfile_manifest(rel: str, manifests: set[str]) -> str | None:
 
 
 def classify(
-    paths: list[str],
+    paths: Iterable[str],
     *,
     repo_root: Path,
     manifests: set[str],
     settings: ScopeSettings,
-    unplanned_in_use: int,
-    protected: frozenset[str] = frozenset(),
 ) -> ScopeDecision:
-    """Decide which out-of-scope changes may be kept.
+    """Decide what happens to each changed file outside the plan.
 
-    ``protected`` names files that are never kept here, such as another plan
-    task's file during a single-task invocation.
+    Nothing outside the plan fails an attempt. Protected paths and symlinks that
+    point outside the repository are reverted. Everything else is kept and
+    recorded; lockfiles and deleted files are labelled so the reviewer can see them.
     """
 
     root = repo_root.resolve()
     decision = ScopeDecision()
-    unplanned: list[str] = []
 
     for rel in sorted(paths):
-        if rel in protected:
-            decision.rejected[rel] = "belongs to another plan task"
-        elif not (root / rel).exists():
-            decision.rejected[rel] = "deletes a file"
-        elif is_protected(rel, settings.blocked_paths):
+        if is_protected(rel, settings.blocked_paths):
             decision.rejected[rel] = "protected path"
-        elif settings.allow_lockfiles and (manifest := lockfile_manifest(rel, manifests)):
+        elif escapes_repository(root, rel):
+            decision.rejected[rel] = "symlink points outside the repository"
+        elif manifest := lockfile_manifest(rel, manifests):
             decision.kept[rel] = {"kind": KIND_LOCKFILE, "manifest": manifest}
+        elif not (root / rel).exists():
+            decision.kept[rel] = {"kind": KIND_DELETED}
         else:
-            unplanned.append(rel)
-
-    limit = settings.max_unplanned_files
-    if unplanned_in_use + len(unplanned) > limit:
-        for rel in unplanned:
-            decision.rejected[rel] = f"over the limit of {limit} unplanned file(s)"
-    else:
-        for rel in unplanned:
             decision.kept[rel] = {"kind": KIND_UNPLANNED}
 
     return decision
+
+
+def escapes_repository(root: Path, rel: str) -> bool:
+    """Return whether ``rel`` is a symlink whose target lies outside ``root``."""
+
+    path = root / rel
+    return path.is_symlink() and not path.resolve().is_relative_to(root)
 
 
 def deviations_path(context_dir: Path) -> Path:
@@ -221,8 +218,24 @@ def active_deviations(context_dir: Path, repo_root: Path) -> dict[str, dict]:
     return {rel: entry for rel, entry in entries.items() if rel in current}
 
 
-def unplanned_count(deviations: dict[str, dict]) -> int:
-    return sum(1 for entry in deviations.values() if entry.get("kind") == KIND_UNPLANNED)
+def apply_decision(
+    decision: ScopeDecision,
+    *,
+    revert: Callable[[list[str]], None],
+    context_dir: Path,
+    state_name: str,
+) -> ScopeDecision:
+    """Revert the rejected paths, then record the kept ones for the reviewer."""
+
+    if decision.rejected:
+        revert(sorted(decision.rejected))
+        for rel, reason in sorted(decision.rejected.items()):
+            logger.warning("Reverted %s: %s", rel, reason)
+
+    record_deviations(context_dir=context_dir, kept=decision.kept, state_name=state_name)
+    for rel, info in sorted(decision.kept.items()):
+        logger.info("Recorded unplanned change for review: %s (%s)", rel, info["kind"])
+    return decision
 
 
 def settle_scope(
@@ -233,18 +246,21 @@ def settle_scope(
     context_dir: Path,
     state_name: str,
     settings: ScopeSettings,
-    protected: frozenset[str] = frozenset(),
 ) -> ScopeDecision:
-    """Keep the out-of-scope changes the policy allows and revert the rest.
+    """Settle the changes one coder invocation made outside its plan files.
 
-    ``allowed`` are the files this invocation may edit; deviations already
-    recorded for the ticket are allowed too. ``plan_files`` are every plan
-    target (repo-relative), used to recognise lockfiles.
+    ``allowed`` are the files this invocation edits (plan targets). Deviations
+    already recorded for the ticket are not changed again. ``plan_files`` are
+    every plan target (repo-relative), used to recognise lockfiles.
     """
 
     root = snapshot.repo_root
     active = active_deviations(context_dir, root)
-    candidates = find_out_of_scope(snapshot, set(allowed) | {root / rel for rel in active})
+    candidates = [
+        rel
+        for rel in find_out_of_scope(snapshot, set(allowed) | {root / rel for rel in active})
+        if rel not in plan_files or is_protected(rel, settings.blocked_paths)
+    ]
     if not candidates:
         return ScopeDecision()
 
@@ -253,16 +269,55 @@ def settle_scope(
         repo_root=root,
         manifests=set(plan_files) | set(active),
         settings=settings,
-        unplanned_in_use=unplanned_count(active),
-        protected=protected,
+    )
+    return apply_decision(
+        decision,
+        revert=lambda paths: revert_paths(snapshot, paths),
+        context_dir=context_dir,
+        state_name=state_name,
     )
 
-    revert_paths(snapshot, sorted(decision.rejected))
-    record_deviations(context_dir=context_dir, kept=decision.kept, state_name=state_name)
-    for rel, info in sorted(decision.kept.items()):
-        logger.warning("Kept unplanned change for review: %s (%s)", rel, info["kind"])
 
-    return decision
+def keep_working_tree_changes(
+    *,
+    repo_root: Path,
+    plan_files: set[str],
+    ignored: set[str],
+    context_dir: Path,
+    state_name: str,
+    settings: ScopeSettings,
+) -> ScopeDecision:
+    """Settle every change in the working tree that is outside the plan.
+
+    Used after an agent run (run-tests, or an externally run coder) when no
+    snapshot from before the run exists. ``ignored`` lists files that were
+    already dirty when implementation started; they belong to the developer.
+    Running it again is harmless: recorded deviations stay as they are.
+    """
+
+    root = repo_root.resolve()
+    candidates = [
+        rel
+        for rel in changed_paths(root)
+        if (rel not in plan_files or is_protected(rel, settings.blocked_paths))
+        and rel not in ignored
+        and not rel.startswith(IGNORED_PREFIXES)
+    ]
+    if not candidates:
+        return ScopeDecision()
+
+    decision = classify(
+        candidates,
+        repo_root=root,
+        manifests=set(plan_files) | set(active_deviations(context_dir, root)),
+        settings=settings,
+    )
+    return apply_decision(
+        decision,
+        revert=lambda paths: [restore_from_head(root, rel) for rel in paths],
+        context_dir=context_dir,
+        state_name=state_name,
+    )
 
 
 def authorized_files(
@@ -291,50 +346,82 @@ def write_unplanned_report(
     *,
     context_dir: Path,
     repo_root: Path,
-    settings: ScopeSettings,
+    skipped_tasks: list[dict[str, str]],
 ) -> Path:
-    """Write ``unplanned-changes.md`` for the reviewer and the PR author."""
+    """Write ``unplanned-changes.md`` for the reviewer and the PR author.
+
+    ``skipped_tasks`` are plan tasks whose file is unchanged (dicts with
+    ``id``, ``file_path`` and ``instructions``). They are not failures, but the
+    reviewer must confirm that the task's condition really does not apply.
+    """
 
     root = repo_root.resolve()
     active = active_deviations(context_dir, root)
     lockfiles = {rel: e for rel, e in active.items() if e.get("kind") == KIND_LOCKFILE}
-    unplanned = sorted(rel for rel, e in active.items() if e.get("kind") == KIND_UNPLANNED)
+    others = sorted(rel for rel, e in active.items() if e.get("kind") != KIND_LOCKFILE)
 
     lines = ["# Unplanned changes", ""]
-    if not active:
-        lines.append("No files outside plan.yaml were changed.")
-    else:
+    lines.append(
+        "These changes are not required by plan.yaml. They are recorded so the reviewer can "
+        "check them. jira2pr commits them with the planned files unless the reviewer rejects them."
+        if active
+        else "No files outside plan.yaml were changed."
+    )
+    if active:
         lines += [
-            (
-                "These files are not in plan.yaml. jira2pr kept them and will commit them "
-                "with the planned files."
-            ),
             "",
             (
-                f"Unplanned files: {len(unplanned)} of {settings.max_unplanned_files} allowed "
-                "(lockfiles do not count)."
-            ),
-            "",
-            (
-                "Accept or reject each file. To reject one, add a `changes_requested` finding "
-                "that names the file and tells the coder to revert or fix it."
+                "Every file below needs an explicit accept or reject in review.md, with a reason. "
+                "To reject one, add a `changes_requested` finding that names the file and tells the "
+                "coder to revert or fix it."
             ),
         ]
+        if others:
+            lines += ["", "## Unplanned files", ""]
+            for rel in others:
+                lines += [f"### `{rel}` ({_describe(active[rel])})", "", "~~~diff", _file_diff(root, rel), "~~~", ""]
         if lockfiles:
-            lines += ["", "## Lockfiles", ""]
+            lines += ["## Lockfiles", ""]
             lines += [
                 f"- `{rel}`: regenerated for `{entry.get('manifest', '?')}` (diff omitted)"
                 for rel, entry in sorted(lockfiles.items())
             ]
-        if unplanned:
-            lines += ["", "## Unplanned files"]
-            for rel in unplanned:
-                lines += ["", f"### `{rel}`", "", "~~~diff", _file_diff(root, rel), "~~~"]
+            lines.append("")
+
+    if skipped_tasks:
+        lines += [
+            "## Plan tasks with no change",
+            "",
+            (
+                "These plan tasks left their file unchanged. The planner marked them as conditional, "
+                "so no change is expected unless the condition holds. Check the condition yourself. "
+                "If it holds, add a finding for the task's file_path."
+            ),
+            "",
+        ]
+        for task in skipped_tasks:
+            lines += [
+                f"### {task['id']}: `{task['file_path']}`",
+                "",
+                f"Instructions: {' '.join(task['instructions'].split())}",
+                "",
+            ]
 
     path = context_dir / REPORT_FILENAME
     context_dir.mkdir(parents=True, exist_ok=True)
-    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    path.write_text("\n".join(lines).rstrip("\n") + "\n", encoding="utf-8")
     return path
+
+
+def _describe(entry: dict) -> str:
+    """Short label for the reviewer: what kind of change this is."""
+
+    if entry.get("kind") == KIND_DELETED:
+        return "deleted"
+    rel = entry.get("path", "")
+    if any(hint in f"{rel}/" for hint in TEST_PATH_HINTS) or PurePosixPath(rel).name.startswith("test_"):
+        return "test file: check no assertion was weakened"
+    return "unplanned"
 
 
 def _file_diff(root: Path, rel: str) -> str:

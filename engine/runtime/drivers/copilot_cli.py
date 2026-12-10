@@ -50,9 +50,11 @@ class CopilotCliDriver(Driver):
         if FS_WRITE not in tools:
             argv += ["--deny-tool", "write"]
         elif invocation.write_scope:
-            # Copilot can scope writes to exact absolute paths.
+            # Copilot can scope writes to exact absolute paths. A directory (the
+            # repository root for edit roles) grants every file beneath it.
             for path in invocation.write_scope:
-                argv += ["--allow-tool", f"write({path.resolve()})"]
+                rule = f"{path.resolve()}/**" if path.is_dir() else str(path.resolve())
+                argv += ["--allow-tool", f"write({rule})"]
         else:
             argv += ["--allow-tool", "write"]
 

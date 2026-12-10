@@ -2,7 +2,7 @@ version: 1
 
 workflow: feature
 
-initial_state: jira-ingest
+initial_state: preflight
 
 # Global safety net across ALL states (not per-state retries): bounds total
 # loop iterations for the whole run regardless of which states are
@@ -23,6 +23,16 @@ budgets:
   implement-cycle: 5
 
 states:
+  # Deterministic gate before any agent runs. The repository's test command
+  # must pass on the unmodified tree; otherwise the run escalates to a human
+  # rather than letting the coder inherit failures that already existed.
+  preflight:
+    kind: preflight
+    transitions:
+      success: jira-ingest
+      failure: human-review
+      escalate: human-review
+
   jira-ingest:
     worker: jira-reader
     produces:
@@ -40,6 +50,10 @@ states:
 
   plan:
     worker: planner
+    # Pause after a successful plan until a human runs `jira2pr approve`
+    # (or `approve --reject --feedback ...`, which re-enters this state).
+    # Skipped only when requirements.md says "Plan Approval Required: No".
+    approval: true
     produces:
       - plan.yaml
     consumes:

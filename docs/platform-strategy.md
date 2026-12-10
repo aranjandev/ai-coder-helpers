@@ -360,9 +360,7 @@ verification:
   lint_fix_command: uv run ruff check --fix   # optional; the plan's files are appended; empty disables
 
 scope:
-  max_unplanned_files: 3   # files outside plan.yaml the coder may keep, per ticket
-  allow_lockfiles: true    # lockfiles next to (or above) a planned manifest; not counted
-  blocked_paths: []        # extra globs that are never kept
+  blocked_paths: []        # extra globs always reverted (changes outside plan.yaml are recorded, never limited)
 ```
 
 Roles can be mixed across drivers, models, and endpoints with `endpoints` and `roles`:
@@ -528,7 +526,7 @@ available.
 
 ```text
 copilot -p <message> --model <model> --no-ask-user --silent --add-dir <repo>
-        --allow-tool 'write(<abs path>)' ...      # one rule per write_scope path (else write / --deny-tool write)
+        --allow-tool 'write(<abs path>)' ...      # one rule per write_scope path; a directory (the repo root) becomes 'write(<dir>/**)'
         --allow-tool 'shell(<name>:*)' ...        # shell.run command names, git-read prefixes
         --deny-tool 'shell(git push)' ... --deny-tool 'shell(gh:*)'
         (--deny-tool shell when no shell tool is granted)
@@ -594,8 +592,9 @@ instructions):
 
 **Scope enforcement.** Every write-capable run is wrapped in `task_scope.capture_scope()` /
 `revert_out_of_scope()`. An artifact worker's changes outside its artifact are reverted and logged. A coder's changes
-outside its allowed files are reverted and fail the attempt (`out-of-scope-edit`). Runtime data that jira2pr writes
-while an agent runs (`.jira2pr/logs/`, `.jira2pr/context/`, `.jira2pr/state/`) is never reverted.
+outside the plan are recorded (see **Unplanned changes**); only protected paths and symlinks pointing outside the
+repository are reverted. Runtime data that jira2pr writes while an agent runs (`.jira2pr/logs/`, `.jira2pr/context/`,
+`.jira2pr/state/`) is never reverted.
 
 ## Integrations
 
@@ -912,9 +911,10 @@ step():
     ├─ invoke worker through the backend (role → driver/model from execution.yaml)   [kind: worker]
     │     ├─ state.produces non-empty → artifact worker → normalize → validate (finalize_artifact)
     │     └─ state.produces empty     → coder: plan pass, task-by-task, or a fix pass
-    │                                    (scope revert + untouched-task / empty-diff checks)
+    │                                    (protected-path reverts + empty-diff check)
     ├─ evaluate (see "Who judges what")
-    │     ├─ kind: verification → verify_implementation (scope + lint-fix + tests + lint)
+    │     ├─ kind: preflight    → test command on the unmodified repository (failure escalates)
+    │     ├─ kind: verification → verify_implementation (lint-fix + tests + lint; reports scope)
     │     ├─ reviewer           → review-verdict block
     │     ├─ supervised state   → supervisor via the backend
     │     └─ validation.supervisor: false → success
@@ -925,7 +925,7 @@ step():
 ```
 
 `WorkerOutputError` from the worker skips evaluation: source `artifact-validation` becomes `invalid_output`, every
-other source (`llm-error`, `out-of-scope-edit`, `untouched-tasks`, `empty-diff`, `verification`) becomes `failure`.
+other source (`llm-error`, `empty-diff`, `verification`) becomes `failure`.
 
 ## Who judges what
 
@@ -933,9 +933,9 @@ other source (`llm-error`, `out-of-scope-edit`, `untouched-tasks`, `empty-diff`,
 |-------|--------|-----------|
 | `jira-ingest` | jira-reader | deterministic validator (`requirements.md`), then supervisor on meaning only (criteria `jira-ingest`) |
 | `plan` | planner | deterministic validator (`validate_plan`), then supervisor on meaning only (criteria `planning`) |
-| `implement` | coder | `validation.supervisor: false`. **Plan mode:** out-of-scope changes are reverted and fail the attempt; every task must have changed its file relative to the baseline (`untouched-tasks`); a pass that changes no plan file fails with `empty-diff`. **Task mode:** the same checks per task (`out-of-scope-edit`, `empty-diff` on the task's file). A driver failure is `llm-error`. Otherwise the next state, `run-tests`, judges the result |
-| `run-tests` | none (`kind: verification`) | `verify_implementation()`: `check_scope()` (out-of-scope files and untouched tasks against the baseline), then the optional `lint_fix_command` on the plan's changed files, then the test and lint commands. Pass → `review`. Fail → `implement` with the reasons as feedback |
-| `review` | reviewer | the reviewer's trailing `review-verdict` block: `approve` → success, `escalate` → escalate, `changes_requested` → failure to `implement` with one finding per file (`file` + `instruction`). A missing or malformed block, or an unknown file, is `invalid_output` and re-runs `review` |
+| `implement` | coder | `validation.supervisor: false`. Changes outside the plan and plan tasks whose file is unchanged are recorded for the reviewer, never failures. **Only** an attempt that changed nothing anywhere in the repository fails (`empty-diff`), and so does a driver failure (`llm-error`). Otherwise the next state, `run-tests`, judges the result |
+| `run-tests` | none (`kind: verification`) | `verify_implementation()`: `check_scope()` settles the changes outside the plan (protected paths reverted, the rest recorded) and writes `unplanned-changes.md`; then the optional `lint_fix_command`, then the test and lint commands. Only failing tests or lint fail it. Pass → `review`. Fail → `implement` with the reasons as feedback |
+| `review` | reviewer | the reviewer's trailing `review-verdict` block: `approve` → success, `escalate` → escalate, `changes_requested` → failure to `implement` with one finding per file (`file` + `instruction`). The review must mention every unplanned file and every unchanged plan task, or it is `invalid_output` and re-runs `review`. A missing or malformed block, or an unknown file, is also `invalid_output` |
 | `submit` | pr-author | deterministic validation of `pr-description.md` (sections and `pr-actions` block), then action execution (`git.commit`, `git.push`, `pr.create`/`pr.update`). `validation.supervisor: false`: no supervisor |
 
 ## Implement state: plan and task strategies
@@ -960,45 +960,51 @@ commands:   test_command, lint_command, jira2pr verify-implementation
 
 Afterwards the executor:
 
-1. applies the deviation policy (`deviations.py`) to changes outside the plan files: kept files are recorded, the rest
-   are reverted and fail the attempt with `out-of-scope-edit` (see **Unplanned changes** below);
-2. runs `check_scope()` and fails with `untouched-tasks` if any task did not change its file relative to the baseline
-   (`create` target exists, `delete` target is gone, `modify` target differs);
-3. fails with `empty-diff` if no plan file changed in this attempt, unless the previous attempt failed with
-   `out-of-scope-edit`, `llm-error` or `empty-diff`, every task has already changed its file, and no review finding is
-   open. Then the earlier work stands, and the attempt succeeds.
+1. records the changes outside the plan files for the reviewer (`deviations.py`). Protected paths and symlinks that
+   point outside the repository are reverted, silently;
+2. fails with `empty-diff` only if nothing changed anywhere in the repository in this attempt, unless the previous
+   attempt failed with `llm-error` or `empty-diff`, earlier work is on disk (a plan file or a recorded deviation changed),
+   and no review finding is open. Then the earlier work stands, and the attempt succeeds.
+
+Plan tasks whose file is unchanged are not checked here. They are listed for the reviewer (see **Unplanned changes**).
 
 **`task`.** `_invoke_repository_worker()` runs the coder once per plan task, for models that edit one file reliably. Each
 call gets a small `coder-task-<id>.yaml` context file, the files of the task's dependencies as read-only context, and
-exactly one editable file. After each task, the deviation policy runs (another task's file is never kept) and the
-task's file must have changed (`empty-diff`, with the same exception for earlier kept work). These task-level failures, and a driver failure inside a task (`llm-error`), carry
-`resume_from: <task>`: the retry resumes at that task, and earlier tasks keep their edits. When re-entered with review
-findings, only tasks whose `file_path` has an open finding run, with the finding instructions in their context.
+one primary file. After each task the changes outside the plan are recorded. A task whose file stays unchanged is not
+a failure; the attempt-level `empty-diff` check applies to the whole attempt. A driver failure inside a task (`llm-error`)
+carries `resume_from: <task>`: the retry resumes at that task, and earlier tasks keep their edits. When re-entered with
+review findings, only tasks whose `file_path` has an open finding run, with the finding instructions in their context.
 
 Both checks verify that the coder changed the planned files and only tolerated extras. They do not verify that it did
 what the plan asked. `run-tests` catches gaps the tests exercise, and `review` judges the combined change using
 `implementation-diff.patch` and `unplanned-changes.md`. The commit manifest (plan files plus kept deviations) is the
 last check on scope.
 
-**Unplanned changes.** A change outside the files an invocation may edit is classified:
+**Plan guidance and write access.** `plan.yaml` is guidance. The coder's primary files are the plan's `file_path`
+targets (`AgentInvocation.edit_files`), but a coder may write any file inside the repository (`AgentInvocation.write_scope`
+is the repository root; Copilot CLI receives `--allow-tool 'write(<repo>/**)'`). It may never write outside the
+repository.
 
-1. deletions and protected paths (`.jira2pr/`, CI config such as `.github/workflows/`, `.env*` except templates,
-   key files, and `scope.blocked_paths`) are rejected;
-2. a lockfile in the directory of a planned manifest, or above it (`uv.lock` for `pyproject.toml`, `package-lock.json`
-   for `package.json`, `Cargo.lock`, `go.sum`, ...), is kept and not counted;
-3. other files are kept while the ticket's unplanned files stay within `scope.max_unplanned_files`; otherwise every new
-   unplanned file of the attempt is rejected.
+**Unplanned changes.** Every changed file outside the plan is recorded, with no limit on how many:
 
-Rejected files are reverted and fail the attempt. Kept files are recorded in `deviations.json`, become editable in later
-attempts, and are committed with the plan. `run-tests` writes `unplanned-changes.md` (their diffs; lockfile diffs are
-omitted) for the reviewer, who may reject any of them with a finding naming that file, and for the PR author, who lists
-them in the PR. A deviation the coder later reverts drops out of the count and the commit. In the step protocol,
-`jira2pr record` applies the same policy but does not revert: rejected files must be reverted by the agent.
+1. protected paths (`.jira2pr/`, CI config such as `.github/workflows/`, `.env*` except templates, key files, and
+   `scope.blocked_paths`) and symlinks that point outside the repository are reverted silently and logged;
+2. a deleted file is recorded as `deleted`; a lockfile next to a changed manifest is labelled `lockfile` (for example
+   `uv.lock` for `pyproject.toml`, `package-lock.json`, `Cargo.lock`, `go.sum`);
+3. every other file is recorded as `unplanned`.
 
-**Fix pass (both strategies).** When `implement` is re-entered with `verification` feedback (failing scope, tests, or
-lint from `run-tests`), the coder runs one `fix_repository()` call over all plan files, with `test-results.txt` and
-`lint-results.txt` as read-only context. Out-of-scope changes fail with `out-of-scope-edit`. If the fix changes
-nothing, the attempt fails as `verification` again, keeping the original details.
+Recorded files go to `deviations.json`, become primary files in later attempts, and are committed with the plan.
+`run-tests` writes `unplanned-changes.md`: each unplanned file with its diff (test files are marked so the reviewer
+checks that no assertion was weakened; lockfile diffs are omitted), then every plan task whose file is unchanged with its
+`instructions`. The reviewer must mention each unplanned file and each unchanged task in `review.md`, accepting or
+rejecting it; otherwise the review is `invalid_output`. The reviewer rejects a file with a finding naming it, and the
+PR author lists both kinds in the PR. A deviation the coder later reverts drops out of the commit. In the step protocol,
+`jira2pr record` applies the same policy.
+
+**Fix pass (both strategies).** When `implement` is re-entered with `verification` feedback (failing tests or lint from
+`run-tests`), the coder runs one `fix_repository()` call with `test-results.txt` and `lint-results.txt` as read-only
+context. The fix may change any file in the repository. If the fix changes nothing anywhere in the repository, the attempt
+fails as `verification` again, keeping the original details.
 
 **Review findings.** Every finding is kept in `<state>-findings.json` with a `status`:
 
@@ -1051,13 +1057,11 @@ task-mode task failures, `<state>:<task>`.
 
 1. A `failure` from a state with `retry.budget` increments that budget, whatever the failure target. Failures from
    `run-tests` and `review` (`changes_requested`) both increment `implement-cycle`.
-2. In task mode, a task-level failure in `implement` (`llm-error`, `empty-diff`, `out-of-scope-edit`, each with
-   `resume_from`) increments that task's own counter, `implement:<task>`, so a failure in one task does not use up
-   another task's retries.
+2. In task mode, a task-level failure in `implement` (`llm-error`, with `resume_from`) increments that task's own counter,
+   `implement:<task>`, so a failure in one task does not use up another task's retries.
 3. Otherwise, a self-loop failure, an `invalid_output`, or a cross-state failure from a state with `max_attempts`
-   increments the state's own counter. This covers every plan-mode `implement` failure (`llm-error`,
-   `out-of-scope-edit`, `untouched-tasks`, `empty-diff`), a fix pass that changes nothing (`verification`), and a
-   malformed `review.md` (`review`).
+   increments the state's own counter. This covers every plan-mode `implement` failure (`llm-error`, `empty-diff`), a
+   fix pass that changes nothing (`verification`), and a malformed `review.md` (`review`).
 4. Any other cross-state failure is plain routing and increments nothing.
 
 Counters are cumulative for the run. Nothing resets them on forward progress. When a counter reaches its limit, the
@@ -1067,11 +1071,12 @@ The canonical `feature` workflow counts as follows:
 
 | Failure | Mode | Counter | Limit |
 |---------|------|---------|-------|
+| `preflight` test command fails on the unmodified repository | all | none: escalates at once | — |
 | `jira-ingest` invalid `requirements.md` or supervisor `failure` (self-loop) | all | `jira-ingest` | 2 |
 | `plan` invalid `plan.yaml` or supervisor `failure` (self-loop) | all | `plan` | 3 |
-| `implement` `llm-error`, `out-of-scope-edit`, `untouched-tasks`, `empty-diff`, or a no-change fix pass | plan (default) | `implement` | 4 |
-| `implement` task-level `llm-error`, `out-of-scope-edit`, or `empty-diff` | task | `implement:<task>` | 4 per task |
-| `implement` fix-pass failure, or a final no-change check | task | `implement` | 4 |
+| `implement` `llm-error`, `empty-diff` (nothing changed anywhere), or a no-change fix pass | plan (default) | `implement` | 4 |
+| `implement` task-level `llm-error` | task | `implement:<task>` | 4 per task |
+| `implement` fix-pass failure, or a task-mode zero-change attempt (`empty-diff`) | task | `implement` | 4 |
 | `run-tests` verification failed (`→ implement`) | all | `implement-cycle` | 5, shared |
 | `review` `changes_requested` (`→ implement`) | all | `implement-cycle` | 5, shared |
 | `review` malformed `review.md` (`invalid_output`, self-loop) | all | `review` | 3 |
@@ -1104,8 +1109,8 @@ blocked once `total_iterations` has reached the cap.
 |---|---|---|---|---|
 | 1 | jira-ingest | Succeeds | — | 1 |
 | 2 | plan | Succeeds | — | 2 |
-| 3 | implement | The coder edits `a.py` and `b.py` but not `test_a.py`. `untouched-tasks` (`T3`) routes back to `implement`. | `implement` = 1 | 3 |
-| 4 | implement | Retry with the feedback; every task changed its file. | — | 4 |
+| 3 | implement | The coder run fails (`llm-error`) and routes back to `implement`. | `implement` = 1 | 3 |
+| 4 | implement | Retry with the feedback; the coder edits `a.py`, `b.py` and `test_a.py`. | — | 4 |
 | 5 | run-tests | Tests fail and route to `implement` | `implement-cycle` = 1 | 5 |
 | 6 | implement | Fix pass from the test output | — | 6 |
 | 7 | run-tests | Pass | — | 7 |
@@ -1116,9 +1121,9 @@ blocked once `total_iterations` has reached the cap.
 | 12 | submit | `pr-description.md` valid, actions succeed, then `done` | — | 12 |
 
 The run completes with 12 of 16 visits used and 2 of 5 shared cycles used. Each failure costs one visit, and that
-visit counts toward the cap as well as toward its own counter.
+visit counts toward the cap as well as toward its own counter. The `preflight` visit runs before visit 1 and is not counted in this table.
 
-In task mode, visit 3 would instead stop at `T3` (for example `empty-diff` on `test_a.py`), increment `implement:T3`,
+In task mode, visit 3 would instead fail at the task whose coder run errored (for example `llm-error` on `test_a.py`), increment `implement:T3`,
 and visit 4 would resume at `T3` with `T1` and `T2` kept. Visit 9 would re-run only `T1`, the task that owns `a.py`.
 
 **Run B: `jira-ingest` returns invalid output twice**
@@ -1167,22 +1172,22 @@ first `AgentInvocation` instead of running it. The step always uses plan mode, b
 files in one session.
 
 `next` stores the step in `state.metadata.pending_step` (`state`, `attempt`, `phase`). Calling `next` again before
-`record` returns the same step without counting a new visit. For the coder, `next` also stores a digest of each file in
-`write_scope`, and the implementation baseline is written at that point.
+`record` returns the same step without counting a new visit. For the coder, `next` also stores a fingerprint of the
+working tree (changed files and the plan files), and the implementation baseline is written at that point.
 
 `jira2pr record <TICKET> [--supervisor external|driver] [--driver D]`:
 
 1. **Worker phase.** Validates what the external agent left on disk. Artifact states run `finalize_artifact()`. The
-   coder step runs `check_scope()` (`out-of-scope-edit`, `untouched-tasks`) and the empty-diff check against the
-   digests stored by `next`.
+   coder step records the changes outside the plan (`check_scope()`, no failure) and fails with `empty-diff` only if the
+   fingerprint is unchanged since `next`.
 2. **Supervised states.** With `--supervisor external` (default), the step moves to an `evaluate` phase and `record`
    returns `outcome: pending-evaluation`; the next `next` returns the `evaluate` action. With `--supervisor driver`, the
    supervisor runs through the configured driver inside `record`.
 3. **Transition.** Applies the outcome exactly like `step()` (feedback, findings, actions, history, counters) and
    clears `pending_step`. It prints `outcome`, `reason`, `feedback`, and `next_state`.
 
-Unlike `jira2pr run`, an external agent's out-of-scope edits are reported, not reverted: the feedback asks the coder to
-revert them on the retry.
+Unlike `jira2pr run`, an external agent's changes outside the plan are recorded, not reverted, and protected paths are
+reverted by `record`. Nothing outside the plan fails the step.
 
 ## State file
 
@@ -1335,7 +1340,7 @@ A `canonical/workflows/<name>.workflow.yaml` file is a state machine:
 ```yaml
 version: 1
 workflow: feature
-initial_state: jira-ingest
+initial_state: preflight
 retry:
   max_total_iterations:           # optional; integer, or {base, per_task} to scale with plan size
     base: 10
@@ -1343,6 +1348,12 @@ retry:
 budgets:
   implement-cycle: 5              # shared by every state that sets retry.budget
 states:
+  preflight:
+    kind: preflight               # deterministic test run on the unmodified repository; no worker
+    transitions:
+      success: jira-ingest
+      failure: human-review
+      escalate: human-review      # a failing test run escalates at once
   plan:
     worker: planner               # slug from workflows/shared/workers.yaml
     consumes: [requirements.md, decisions/*.md]   # inputs (globs allowed)
@@ -1426,9 +1437,10 @@ context/<TICKET>/repository-map.txt          # git ls-files file inventory (plan
 context/<TICKET>/implement-baseline.json     # dirty files + plan-target digests at the first implement visit
 context/<TICKET>/coder-task-<id>.yaml        # task mode only: per-task context
 context/<TICKET>/deviations.json            # unplanned files kept for review (lockfiles, extras)
-context/<TICKET>/unplanned-changes.md        # evidence: kept unplanned files and their diffs
+context/<TICKET>/unplanned-changes.md        # evidence: unplanned files with diffs, and plan tasks left unchanged
 context/<TICKET>/implementation-diff.patch   # evidence: diff of plan files and kept extras (no lockfiles)
 context/<TICKET>/test-results.txt            # evidence: includes `exit_code:`
+context/<TICKET>/preflight-test-results.txt  # the test run on the unmodified repository, before any agent
 context/<TICKET>/lint-results.txt
 context/<TICKET>/supervisor-<state>-decision.json
 context/<TICKET>/<state>-feedback.json       # WorkerFeedback, addressed to the state that acts on it
@@ -1447,11 +1459,12 @@ deleting files by hand.
 # Safety Boundaries
 
 - **Ticket keys** are validated (`^[A-Z][A-Z0-9]*-[0-9]+$`) before being joined into any path.
-- **Plan paths** must resolve inside the repository root. The coder may edit only plan `file_path` targets (one target
-  per call in task mode); every other change is reverted (`capture_scope` / `revert_out_of_scope`) and fails the
-  attempt. Artifact workers may write only their artifact.
+- **Plan paths** must resolve inside the repository root. The coder may write any file inside the repository, and
+  nothing outside it. Changes outside the plan are recorded for the reviewer, not refused; protected paths and symlinks
+  that point outside the repository are reverted (`capture_scope` / `revert_out_of_scope`). Artifact workers may write
+  only their artifact.
 - **Agent permissions** are granted per role through the driver's tool vocabulary. Shell access is limited to the command
-  prefixes the role needs (Copilot CLI also scopes writes to the role's exact paths), and `git push|commit|reset|checkout|rebase` and `gh` are always denied.
+  prefixes the role needs (Copilot CLI scopes writes to the repository with `write(<repo>/**)`), and `git push|commit|reset|checkout|rebase` and `gh` are always denied.
 - **Commits** stage only files derived from `plan.yaml` (a manifest); `git.py commit` aborts if the
   index holds anything not in the manifest. Only the executor runs git and PR actions.
 - **Capability params** are validated against the DSL's argument template; unknown params and missing
@@ -1500,7 +1513,7 @@ Tests load `canonical/` from the repo root (`conftest.py` also puts `engine/` an
 | `No model configured for role '<role>' on driver '<driver>'` | set `drivers.<driver>.models.<role>` or `roles.<role>.model` in `.jira2pr/config/execution.yaml` |
 | Workflow ends `escalated` | read `state/<TICKET>.yaml` → `escalations` and `retry_counts`, and `context/<TICKET>/*-feedback.json`. The counter that ran out tells you why: `implement-cycle` means five `run-tests` failures or review change requests; `implement` or `implement:<task>` means four coder failures; `review` means three malformed `review.md`; `submit` means an invalid `pr-description.md`. Fix, then `jira2pr resume <TICKET>` |
 | Plan rejected: `create target already exists` / `modify target does not exist` | the planner's file paths disagree with the repo; feedback is passed to the retry automatically |
-| `untouched-tasks` or `out-of-scope-edit` on `implement` | see `implement-feedback.json`; run `jira2pr verify-implementation <TICKET> --scope-only` to check the working tree against the baseline |
+| `implement` `llm-error`, `empty-diff`, `verification` | see `implement-feedback.json`; run `jira2pr verify-implementation <TICKET> --scope-only` to list the unplanned changes and unchanged plan tasks | |
 | `run-tests` fails with `No test command configured` | set `verification.test_command` / `lint_command` in `.jira2pr/config/execution.yaml` |
 | Steps mode: `No step in progress` from `record` | run `jira2pr next <TICKET>` first |
 | Need details | rerun with `jira2pr --debug ...`; see `.jira2pr/logs/jira2pr.log` and the driver transcripts in `.jira2pr/logs/agents/` |

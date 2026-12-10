@@ -6,7 +6,6 @@ import subprocess
 from pathlib import Path
 
 from runtime.drivers.config import ScopeSettings
-from runtime.workflow.deviations import record_deviations
 from runtime.workflow.verification import check_scope, ensure_baseline
 
 PLAN = """\
@@ -52,20 +51,24 @@ def _repo(tmp_path: Path) -> tuple[Path, Path, Path]:
     return root, plan, context
 
 
-def test_untouched_tasks_and_out_of_scope_files_are_reported(tmp_path):
+def test_untouched_tasks_are_listed_and_unplanned_changes_do_not_fail(tmp_path):
     root, plan, context = _repo(tmp_path)
     (root / "src/new.py").write_text("y = 2\n", encoding="utf-8")
     (root / "README.md").write_text("# changed\n", encoding="utf-8")
 
-    report = check_scope(context_dir=context, repo_root=root, plan_path=plan)
+    report = check_scope(
+        context_dir=context, repo_root=root, plan_path=plan, settings=ScopeSettings(), state_name="run-tests"
+    )
 
     assert report.untouched_tasks == ["T1", "TEST1"]
-    # notes.txt was dirty before implementation started, so it is ignored.
-    assert report.out_of_scope == ["README.md"]
-    assert not report.passed
+    # notes.txt was dirty before implementation started, so it belongs to the developer.
+    assert report.unplanned.keys() == {"README.md"}
+    assert report.unplanned["README.md"]["kind"] == "unplanned"
+    assert report.reverted == {}
+    assert report.passed
 
 
-def test_complete_in_scope_implementation_passes(tmp_path):
+def test_complete_implementation_has_nothing_to_report(tmp_path):
     root, plan, context = _repo(tmp_path)
     (root / "src/app.py").write_text("x = 2\n", encoding="utf-8")
     (root / "src/new.py").write_text("y = 2\n", encoding="utf-8")
@@ -74,9 +77,13 @@ def test_complete_in_scope_implementation_passes(tmp_path):
     (root / ".jira2pr").mkdir()
     (root / ".jira2pr/state.yaml").write_text("x\n", encoding="utf-8")
 
-    report = check_scope(context_dir=context, repo_root=root, plan_path=plan)
+    report = check_scope(
+        context_dir=context, repo_root=root, plan_path=plan, settings=ScopeSettings(), state_name="run-tests"
+    )
 
     assert report.passed
+    assert report.untouched_tasks == []
+    assert report.unplanned == {}
     assert report.to_dict()["reasons"] == []
 
 
@@ -89,24 +96,22 @@ def test_baseline_is_written_once(tmp_path):
     assert baseline.read_text() == before
 
 
-def test_scope_policy_reports_keepable_changes_as_unplanned(tmp_path):
+def test_unplanned_changes_are_recorded_and_protected_paths_reverted(tmp_path):
     root, plan, context = _repo(tmp_path)
     (root / "src/app.py").write_text("x = 2\n", encoding="utf-8")
     (root / "src/helper.py").write_text("h = 1\n", encoding="utf-8")
+    (root / ".env").write_text("TOKEN=x\n", encoding="utf-8")
     (root / "README.md").unlink()
 
-    strict = check_scope(context_dir=context, repo_root=root, plan_path=plan)
-    assert strict.out_of_scope == ["README.md", "src/helper.py"]
-
     report = check_scope(
-        context_dir=context, repo_root=root, plan_path=plan, settings=ScopeSettings()
+        context_dir=context, repo_root=root, plan_path=plan, settings=ScopeSettings(), state_name="run-tests"
     )
-    assert report.unplanned == {"src/helper.py": {"kind": "unplanned"}}
-    assert report.out_of_scope == ["README.md"]
-    assert "README.md (deletes a file)" in report.reasons()[0]
 
-    # Once recorded, the kept file is in scope even without the policy.
-    record_deviations(context_dir=context, kept=report.unplanned, state_name="implement")
-    assert check_scope(context_dir=context, repo_root=root, plan_path=plan).out_of_scope == [
-        "README.md"
-    ]
+    assert {path: entry["kind"] for path, entry in report.unplanned.items()} == {
+        "README.md": "deleted",
+        "src/helper.py": "unplanned",
+    }
+    assert report.reverted == {".env": "protected path"}
+    assert not (root / ".env").exists()
+    assert report.passed
+    assert report.untouched_tasks == ["T2", "TEST1"]

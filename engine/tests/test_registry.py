@@ -48,9 +48,9 @@ def test_feature_workflow_loaded():
     reg = _load()
     assert "feature" in reg.workflows
     feature = reg.workflows["feature"]
-    assert feature.initial_state == "jira-ingest"
+    assert feature.initial_state == "preflight"
     assert set(feature.states) == {
-        "jira-ingest", "plan", "implement", "run-tests", "review", "submit", "done", "human-review",
+        "preflight", "jira-ingest", "plan", "implement", "run-tests", "review", "submit", "done", "human-review",
     }
 
 

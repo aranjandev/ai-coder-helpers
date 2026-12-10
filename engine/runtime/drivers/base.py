@@ -115,7 +115,10 @@ class AgentInvocation:
     extra_args: tuple[str, ...] = ()
     # Metadata for logging and the step protocol; drivers do not enforce it.
     output_file: Path | None = None
+    # Paths the role may write. A directory grants everything beneath it.
     write_scope: tuple[Path, ...] = ()
+    # Plan targets the role is asked to edit first (repository-editing roles).
+    edit_files: tuple[Path, ...] = ()
 
     def __post_init__(self) -> None:
         unknown = set(self.tools) - TOOLS

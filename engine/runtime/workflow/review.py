@@ -86,10 +86,13 @@ def _parse_findings(
 def load_review_decision(
     review_path: Path,
     allowed_files: frozenset[str] | None = None,
+    must_mention: frozenset[str] = frozenset(),
 ) -> ReviewDecision:
     """Parse the trailing review-verdict block from review.md.
 
     When ``allowed_files`` is given, every finding must name one of them.
+    Every path in ``must_mention`` must appear in review.md, so that each
+    change outside the plan and each unchanged plan task gets an explicit decision.
     A ``changes_requested`` verdict must include at least one finding.
     """
 
@@ -101,6 +104,13 @@ def load_review_decision(
     content = review_path.read_text(
         encoding="utf-8",
     )
+
+    missing = sorted(path for path in must_mention if path not in content)
+    if missing:
+        raise ReviewDecisionError(
+            "review.md must address each of these files (accept or reject it, with a reason): "
+            + ", ".join(missing)
+        )
 
     match = _REVIEW_VERDICT_RE.search(
         content

@@ -51,8 +51,12 @@ from runtime.workflow.action_executor import (
     ActionExecutionError,
     execute_actions,
 )
-from runtime.workflow.deviations import active_deviations, record_deviations
-from runtime.workflow.evidence import ImplementationEvidence
+from runtime.workflow.deviations import active_deviations
+from runtime.workflow.evidence import (
+    EvidenceCollectionError,
+    ImplementationEvidence,
+    run_preflight_tests,
+)
 from runtime.workflow.feedback import (
     FINDING_ADDRESSED,
     OPEN_FINDING_STATUSES,
@@ -82,9 +86,11 @@ from runtime.workflow.supervisor_invoker import (
     prepare_supervisor,
     read_decision,
 )
+from runtime.workflow.task_scope import tree_changed_since, tree_fingerprint
 from runtime.workflow.verification import (
     check_scope,
-    file_digest,
+    load_plan_entries,
+    unchanged_plan_tasks,
     verify_implementation,
 )
 from runtime.workflow.worker_invoker import (
@@ -233,6 +239,49 @@ class WorkflowExecutor:
     # Evaluation
     # ------------------------------------------------------------------
 
+    def _evaluate_preflight(
+        self,
+        *,
+        ticket_key: str,
+    ) -> tuple[
+        str,
+        dict,
+        WorkerFeedback | None,
+        ImplementationEvidence | None,
+    ]:
+        """Run the test command on the unmodified repository. Any failure escalates."""
+
+        try:
+            result = run_preflight_tests(project=self._project, ticket_key=ticket_key)
+        except EvidenceCollectionError as exc:
+            reason = f"Preflight tests could not run: {exc}"
+            logger.warning(reason)
+            return "escalate", {"outcome": "escalate", "reason": reason, "violations": []}, None, None
+
+        if result is None or result.passed:
+            return (
+                "success",
+                {
+                    "outcome": "success",
+                    "reason": "Preflight tests passed on the unmodified repository."
+                    if result is not None
+                    else "No test command configured; preflight tests skipped.",
+                    "violations": [],
+                },
+                None,
+                None,
+            )
+
+        reason = (
+            "Preflight tests fail on the unmodified repository "
+            f"(exit code {result.exit_code}). Fix the failing tests before running the "
+            "workflow, so that failures already in the repository are not attributed to "
+            "the implementation. Results: "
+            f"{self._project.context_dir(ticket_key) / 'preflight-test-results.txt'}"
+        )
+        logger.warning(reason)
+        return "escalate", {"outcome": "escalate", "reason": reason, "violations": []}, None, None
+
     def _evaluate_verification(
         self,
         *,
@@ -250,7 +299,7 @@ class WorkflowExecutor:
 
         if report.passed:
             logger.info(
-                "Deterministic verification passed: scope, tests and lint succeeded"
+                "Deterministic verification passed: tests and lint succeeded"
             )
 
             return (
@@ -283,10 +332,6 @@ class WorkflowExecutor:
         )
 
         violations: list[str] = []
-        if report.out_of_scope:
-            violations.append("in_scope")
-        if report.untouched_tasks:
-            violations.append("all_tasks_done")
         if evidence is not None and not evidence.tests_passed:
             violations.append("tests_pass")
         if evidence is not None and not evidence.lint_passed:
@@ -322,15 +367,22 @@ class WorkflowExecutor:
 
         try:
             # Kept unplanned files may be named too, so the reviewer can reject them.
+            # Every unplanned file and every plan task with no change must be
+            # mentioned, so the reviewer accepts or rejects each one explicitly.
+            context_dir = self._project.context_dir(ticket_key)
+            repo_root = self._project.core_dir.parent
+            plan_path = self._project.artifacts_dir(ticket_key) / "plan.yaml"
             decision = load_review_decision(
                 review_path,
-                allowed_files=planned_file_paths(
-                    self._project.artifacts_dir(ticket_key) / "plan.yaml"
-                )
+                allowed_files=planned_file_paths(plan_path)
+                | frozenset(active_deviations(context_dir, repo_root)),
+                must_mention=frozenset(active_deviations(context_dir, repo_root))
                 | frozenset(
-                    active_deviations(
-                        self._project.context_dir(ticket_key),
-                        self._project.core_dir.parent,
+                    task["file_path"]
+                    for task in unchanged_plan_tasks(
+                        context_dir=context_dir,
+                        repo_root=repo_root,
+                        plan_path=plan_path,
                     )
                 ),
             )
@@ -428,6 +480,9 @@ class WorkflowExecutor:
         produced: dict[str, str],
     ) -> tuple[str, dict, WorkerFeedback | None, ImplementationEvidence | None]:
         """Judge a completed visit: deterministic checks, reviewer verdict, or supervisor."""
+
+        if current.kind == "preflight":
+            return self._evaluate_preflight(ticket_key=ticket_key)
 
         if current.kind == "verification":
             return self._evaluate_verification(ticket_key=ticket_key)
@@ -1272,9 +1327,10 @@ class WorkflowExecutor:
         )
 
         if current.worker == "coder" and "before" not in pending:
-            pending["before"] = {
-                str(path): file_digest(path) for path in invocation.write_scope
-            }
+            pending["before"] = tree_fingerprint(
+                self._project.core_dir.parent.resolve(),
+                self._plan_target_paths(ticket_key),
+            )
             state.metadata[PENDING_KEY] = pending
             self._state_manager.save(ticket_key, state)
 
@@ -1401,41 +1457,19 @@ class WorkflowExecutor:
 
         context_dir = self._project.context_dir(ticket_key)
         plan_path = self._project.artifacts_dir(ticket_key) / "plan.yaml"
-        report = check_scope(
+        # Records changes outside the plan and reverts protected ones. Never fails.
+        check_scope(
             context_dir=context_dir,
             repo_root=repo_root,
             plan_path=plan_path,
             settings=self._project.execution.scope,
+            state_name=current.name,
         )
-        record_deviations(context_dir=context_dir, kept=report.unplanned, state_name=current.name)
 
-        if report.out_of_scope:
-            raise WorkerOutputError(
-                source="out-of-scope-edit",
-                reason=(
-                    "The coder may edit only plan.yaml file_path targets, plus a few unplanned "
-                    "files within the scope limits. Revert these changes: "
-                    + "; ".join(
-                        f"{path} ({report.out_of_scope_reasons.get(path, 'not allowed')})"
-                        for path in report.out_of_scope
-                    )
-                    + "."
-                ),
-            )
-
-        if report.untouched_tasks:
-            raise WorkerOutputError(
-                source="untouched-tasks",
-                reason=(
-                    "These plan tasks made no change to their file: "
-                    + ", ".join(report.untouched_tasks)
-                ),
-            )
-
-        before = pending.get("before") or {}
+        before = pending.get("before")
         if (
-            before
-            and all(file_digest(Path(path)) == digest for path, digest in before.items())
+            before is not None
+            and not tree_changed_since(before, repo_root, self._plan_target_paths(ticket_key))
             and not previous_work_is_complete(
                 context_dir=context_dir,
                 state_name=current.name,
@@ -1445,7 +1479,7 @@ class WorkflowExecutor:
         ):
             raise WorkerOutputError(
                 source="empty-diff",
-                reason="The coder made no changes to the plan-authorized files in this attempt.",
+                reason="The coder made no changes anywhere in the repository in this attempt.",
             )
 
         for item in open_findings(read_findings(context_dir, current.name)):
@@ -1458,6 +1492,15 @@ class WorkflowExecutor:
             )
 
         return {}, {}
+
+    def _plan_target_paths(self, ticket_key: str) -> list[Path]:
+        """The plan's files, which a coder's before/after comparison always covers."""
+
+        plan_path = self._project.artifacts_dir(ticket_key) / "plan.yaml"
+        if not plan_path.is_file():
+            return []
+        root = self._project.core_dir.parent.resolve()
+        return [root / entry.file_path for entry in load_plan_entries(plan_path)]
 
     def _plan_mode_project(self) -> RuntimeProject:
         """External harnesses edit many files at once: always use plan mode."""
@@ -1494,6 +1537,7 @@ def _invocation_fields(invocation: AgentInvocation) -> dict:
         "message": invocation.message,
         "output_file": str(invocation.output_file) if invocation.output_file else None,
         "write_scope": [str(path) for path in invocation.write_scope],
+        "edit_files": [str(path) for path in invocation.edit_files],
         "tools": sorted(invocation.tools),
     }
 

@@ -35,8 +35,9 @@ jira2pr resume <TICKET-KEY>              # continue an interrupted one
 The executor runs every role through the agent CLI configured in
 `.jira2pr/config/execution.yaml`. When the command exits, summarize the
 final status and history it prints. Exit code 0 means the workflow completed;
-anything else means it escalated or failed. Report it; do not retry on your
-own.
+exit code 3 means it is waiting for the user to approve the plan (see
+Plan approval); anything else means it escalated or failed. Report it; do not
+retry on your own.
 
 ### Steps (visible sub-agents)
 
@@ -52,10 +53,26 @@ visible sub-agents. Repeat until the action is `done`:
      Save its reply, exactly as returned, to the file named in
      `decision_file`.
    - `record`: no sub-agent is needed.
+   - `await_approval`: the plan needs the user's approval. Show the user the
+     file named in `artifact` and ask whether to approve or reject it. Stop
+     until they answer (see Plan approval).
    - `done`: report `status` and stop.
    - `error`: report the error and stop.
 3. Run `jira2pr record <TICKET-KEY>` and read its JSON. It reports the
    `outcome` and the next state. Continue with step 1.
+
+## Plan approval
+
+When the executor pauses for approval (exit code 3, or the `await_approval`
+action), never approve on the user's behalf. Present the plan, then act on the
+user's explicit answer:
+
+- Approve: run `jira2pr approve <TICKET-KEY>`, then continue with
+  `jira2pr resume <TICKET-KEY>` (Delegate) or `jira2pr next <TICKET-KEY>` (Steps).
+- Reject: run `jira2pr approve <TICKET-KEY> --reject --feedback "<the user's
+  feedback>"`, then continue the same way. The planner revises the plan.
+
+Do not pass `--auto-approve` unless the user asks for an unattended run.
 
 ## Constraints
 

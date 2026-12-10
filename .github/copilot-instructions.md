@@ -1,89 +1,57 @@
 # Project Instructions
 
+<!-- CUSTOMIZE: Replace with a brief description of your project — what it does, who uses it, and its primary purpose. -->
 ## Overview
 
-`jira2pr` is a multi-agent framework for AI-assisted feature development. It reads a JIRA ticket, then plans, implements, reviews, and submits a Pull Request, with developer supervision at every step. A Python workflow executor drives every run and executes each role through an agent CLI driver (GitHub Copilot CLI or Claude Code), with any local or remote model per role. Install shells exist for Copilot (`--platform copilot`), Claude Code (`--platform claude`) and headless use (`--platform runtime`). Its audience is developers who want AI agents to build features in a JIRA-tracked, git-based workflow.
+...
 
+<!-- CUSTOMIZE: Replace with your project's language stack, formatting and linting tools, and any style rules agents should follow when generating or editing code. -->
 ## Code Style
 
-- Languages: Python (3.10+; `.python-version` pins 3.11), Markdown, YAML, JSON
-- Formatter: none enforced. Lint with `ruff` (default rules, no repo config); run `make lint` (`FIX=1 make lint` to auto-fix)
-- Key conventions:
-  - Keep canonical content (`canonical/`) generic and project-agnostic. Platform-specific details belong in `canonical/platform-extras/<platform>/`.
-  - Use `from __future__ import annotations` and type hints in Python modules, following `engine/jira2pr/cli.py`.
-  - Keep Markdown and YAML consistent with the existing files in `canonical/`.
+- Languages: ...
+- Formatter: ...
+- Key conventions: ...
 
+<!-- CUSTOMIZE: Describe your project's architecture — type of project, key directories, major modules, and how they relate. -->
 ## Architecture
 
-- Project type: Python package (`engine/`) plus canonical definitions (`canonical/`). The canonical definitions are compiled into platform-specific output. This is not a standalone application.
+- Project type: ...
 - Key directories:
-  - `canonical/` — Platform-agnostic source of truth for agents, workflows, artifact schemas, capabilities, and state templates. **Edit here, not in generated output.**
-  - `engine/compiler/` — `assembler` package. Validates canonical definitions and renders platform output (`assembler/platforms/copilot.py`, `claude.py`, `runtime.py`).
-  - `engine/runtime/` — Workflow engine (`workflow/`), agent-CLI drivers (`drivers/`), the role backend that builds prompts (`backends/`), integrations for git, GitHub, and JIRA (`integrations/`), and artifact validation (`artifacts/`).
-  - `engine/jira2pr/` — CLI entry point (`jira2pr init|check|run|resume|next|record|validate-artifact|verify-implementation|status|list|clear-cache`).
-  - `engine/tests/` — Unit tests (pytest). `conftest.py` loads `canonical/` from the repo root.
-  - `docs/` — Architecture notes (`platform-strategy.md`).
-  - `.github/` and `.jira2pr/` — Generated output for Copilot and the platform-neutral core. Do not hand-edit; regenerate with `jira2pr init` (then restore the hand-written part of this file above the `AGENTS_SECTION:AUTO_GENERATED` marker).
+  - `src/` — ...
+  - `tests/` — ...
 
+<!-- CUSTOMIZE: Describe how to build, run, and test the project. Include the commands agents should use to verify their changes compile and tests pass. -->
 ## Build and Test
 
-Run these from the repository root unless noted. They require [`uv`](https://docs.astral.sh/uv/).
-
 ```bash
-# Install jira2pr from this checkout (editable)
-make install
+# Install dependencies
+...
 
-# Run the unit test suite
-make test
+# Run tests
+...
 
-# Lint with ruff (FIX=1 to auto-fix)
-make lint
-
-# Regenerate platform output from canonical/ (Copilot), then verify it is up to date
-jira2pr init --platform copilot --target-dir <project-root>
-jira2pr check --platform copilot --target-dir <project-root>
+# Build
+...
 ```
 
-Alternative setup without `uv`, from `engine/`:
-
-```bash
-python3 -m venv .venv && source .venv/bin/activate
-pip install -e .
-pytest tests/ -q
-```
-
+<!-- CUSTOMIZE: List any project-specific conventions agents must follow — naming patterns, file organisation rules, patterns to avoid, etc. -->
 ## Conventions
 
-- All canonical definitions live in `canonical/`. Never edit generated output (`.github/`, `.jira2pr/`, `AGENTS.md`) directly; edit the source and re-run `jira2pr init`.
-- Commit messages follow [Conventional Commits](https://www.conventionalcommits.org/). See `.github/instructions/commit-conventions.instructions.md`.
-- Workflow semantics must stay independent of the execution platform and driver (Copilot, Claude Code, or future ones). Platform differences belong in the install shell; CLI differences belong in a driver (`engine/runtime/drivers/`).
-- Keep the `AGENTS_SECTION:AUTO_GENERATED` block in this file intact. It is managed by `jira2pr`.
-- Runtime data (workflow state under `.jira2pr/state/`, artifacts under `.jira2pr/artifacts/`) is never written by the compiler.
+- ...
 
+<!-- CUSTOMIZE: List runtime and development dependencies, including any CLIs or external services agents will need access to. -->
 ## Dependencies
 
-- Python 3.10+ (3.11 recommended, per `.python-version`)
-- `uv` for `make install`, `make test`, and `make lint`
-- Runtime dependencies (`engine/pyproject.toml`): `PyYAML`
-- Dev dependencies (`engine/pyproject.toml` dependency group `dev`): `pytest`, `ruff`
-- External CLIs and services:
-  - `git`
-  - `gh` (GitHub CLI), used for PR operations
-  - JIRA REST API access
-  - Bitbucket or GitHub API access for PR creation
-  - An agent CLI for headless runs: `copilot` (GitHub Copilot CLI) and/or `claude` (Claude Code), logged in. Role models and local endpoints are set in `canonical/execution.yaml` / `.jira2pr/config/execution.yaml`
+- ...
 
+<!-- CUSTOMIZE: Document required environment variables and any external tool authentication agents need (e.g. API tokens, CLI logins). -->
 ## Environment
 
-Copy `.env.example` to `.env` at the project root and never commit it. The runtime and the PR integrations read these variables:
-
-- `JIRA_BASE_URL` — Base URL of your JIRA instance, no trailing slash (e.g., `https://yourcompany.atlassian.net`)
-- `JIRA_EMAIL` — Email for your JIRA account (`JIRA_USER` is accepted as a legacy alias)
-- `JIRA_API_TOKEN` — JIRA API token, generated at `https://id.atlassian.com/manage-profile/security/api-tokens`
-- `GITHUB_TOKEN` — GitHub PAT with pull request read and write access (required for PR creation via the REST API, unless `gh` is authenticated)
-- `BITBUCKET_TOKEN` and `BITBUCKET_USERNAME` — Bitbucket app password and username, used instead of `GITHUB_TOKEN` for Bitbucket repositories
-- GitHub CLI (`gh`) can be used instead of `GITHUB_TOKEN`. Authenticate it with `gh auth login`.
-
+- `ENV_VAR_NAME` — Description of what it's for
+- GitHub CLI (`gh`) must be authenticated via `gh auth login`
+- JIRA credentials:
+  - `JIRA_API_TOKEN` — Personal access token for JIRA REST API
+  - `JIRA_BASE_URL` — Base URL of your JIRA instance (e.g., `https://yourcompany.atlassian.net`)
 <!-- AGENTS_SECTION:AUTO_GENERATED -->
 
 ## How Agents Contribute to Code
@@ -133,7 +101,7 @@ The state file is committed with the workflow changes so execution can resume ac
 
 | Workflow | Initial State | States |
 |----------|---------------|--------|
-| `feature` | `jira-ingest` | `jira-ingest`, `plan`, `implement`, `run-tests`, `review`, `submit`, `done`, `human-review` |
+| `feature` | `preflight` | `preflight`, `jira-ingest`, `plan`, `implement`, `run-tests`, `review`, `submit`, `done`, `human-review` |
 
 ### Capabilities
 

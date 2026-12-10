@@ -150,3 +150,15 @@ def test_blank_agent_model_for_platform_rejected(monkeypatch):
     with pytest.raises(CanonicalValidationError) as exc_info:
         validate(reg, "copilot")
     assert any("models.coder" in e and "non-empty" in e for e in exc_info.value.errors)
+
+
+def test_preflight_state_with_worker_rejected():
+    reg = _load()
+    feature = reg.workflows["feature"]
+    states = dict(feature.states)
+    states["preflight"] = replace(states["preflight"], worker="coder")
+    reg.workflows["feature"] = replace(feature, states=states)
+
+    with pytest.raises(CanonicalValidationError) as exc_info:
+        validate(reg, "copilot")
+    assert any("preflight state must not declare a worker" in e for e in exc_info.value.errors)

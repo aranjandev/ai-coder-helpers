@@ -21,7 +21,7 @@ from runtime.drivers.base import (
     Endpoint,
 )
 from runtime.drivers.claude_code import ClaudeCodeDriver
-from runtime.drivers.config import ExecutionConfig, ExecutionConfigError
+from runtime.drivers.config import ExecutionConfig, ExecutionConfigError, ScopeSettings
 from runtime.drivers.copilot_cli import CopilotCliDriver
 
 CONFIG = {
@@ -278,3 +278,14 @@ def test_login_failures_stop_the_run_instead_of_retrying(tmp_path):
     )
     with pytest.raises(DriverUnavailableError, match="Not logged in"):
         driver.run(_invocation(tmp_path))
+
+
+def test_copilot_grants_repo_wide_writes_for_a_directory_write_scope(tmp_path):
+    invocation = _invocation(tmp_path, tools=frozenset({FS_READ, FS_WRITE}), write_scope=(tmp_path,))
+    argv, _, _ = CopilotCliDriver().build_command(invocation)
+    assert f"write({tmp_path.resolve()}/**)" in argv
+
+
+def test_legacy_scope_limits_are_accepted_and_ignored():
+    settings = ScopeSettings.from_dict({"max_unplanned_files": 3, "allow_lockfiles": False, "blocked_paths": ["m/*"]})
+    assert settings == ScopeSettings(blocked_paths=("m/*",))

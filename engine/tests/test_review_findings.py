@@ -88,3 +88,21 @@ def test_without_plan_files_findings_are_not_checked(tmp_path: Path):
     decision = load_review_decision(path)
 
     assert decision.findings[0].file == "tools/main.py"
+
+
+def test_review_must_mention_each_required_path(tmp_path: Path):
+    required = frozenset({"helper.py", "scripts/publish.sh"})
+    path = tmp_path / "review.md"
+    path.write_text(
+        "# Review\n\nhelper.py is accepted. scripts/publish.sh: its condition does not hold.\n\n"
+        "```review-verdict\nverdict: approve\nreason: Fine.\n```\n",
+        encoding="utf-8",
+    )
+    assert load_review_decision(path, must_mention=required).verdict == "approve"
+
+    path.write_text(
+        "# Review\n\nhelper.py is accepted.\n\n```review-verdict\nverdict: approve\nreason: Fine.\n```\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ReviewDecisionError, match="scripts/publish.sh"):
+        load_review_decision(path, must_mention=required)
